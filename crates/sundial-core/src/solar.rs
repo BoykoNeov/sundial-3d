@@ -3,7 +3,7 @@
 //! aberration, true obliquity, equation of time from right ascension, and
 //! Delta-T (TT vs UT) from observed/predicted anchor values. Validated
 //! against the NREL SPA worked example to ~0.005 deg. Atmospheric refraction
-//! (Bennett) is applied to the apparent altitude and the shadow-casting Sun
+//! (Saemundsson) is applied to the apparent altitude and the shadow-casting Sun
 //! direction; sunrise/sunset use zenith 90.833 deg.
 
 use crate::vec3::Vec3;
@@ -39,14 +39,18 @@ pub fn delta_t_seconds(jd: f64) -> f64 {
     202.0
 }
 
-/// Atmospheric refraction in degrees for a geometric altitude (Bennett's
-/// formula, standard conditions). ~0.57 deg at the horizon, ~0.017 at 45.
+/// Atmospheric refraction in degrees to add to a *geometric* altitude
+/// (Saemundsson's formula, Meeus 16.4, standard conditions). Bennett's better
+/// known formula is its inverse: it takes the already-refracted altitude and
+/// overestimates by ~20% near the horizon if fed a geometric one.
+/// ~0.48 deg at geometric altitude 0, ~0.57 where the Sun appears to touch
+/// the horizon, ~0.017 at 45.
 pub fn refraction_deg(altitude_deg: f64) -> f64 {
     if altitude_deg < -1.0 {
         return 0.0;
     }
-    let arcmin = 1.0 / (altitude_deg + 7.31 / (altitude_deg + 4.4)).to_radians().tan();
-    arcmin / 60.0
+    let arcmin = 1.02 / (altitude_deg + 10.3 / (altitude_deg + 5.11)).to_radians().tan();
+    (arcmin / 60.0).max(0.0) // the fit dips just below zero at the zenith
 }
 
 /// Julian day for a UTC civil date/time. `hour_utc` may be fractional and
@@ -71,6 +75,10 @@ pub struct SolarCoordinates {
     pub equation_of_time_min: f64,
     pub ecliptic_longitude_deg: f64,
     pub obliquity_deg: f64,
+    /// Nutation in longitude, degrees (shared with the lunar position).
+    pub nutation_longitude_deg: f64,
+    /// Earth-Sun distance, AU.
+    pub distance_au: f64,
 }
 
 pub fn solar_coordinates(jd: f64) -> SolarCoordinates {
@@ -118,6 +126,8 @@ pub fn solar_coordinates(jd: f64) -> SolarCoordinates {
         equation_of_time_min: eot,
         ecliptic_longitude_deg: norm360(lambda),
         obliquity_deg: eps,
+        nutation_longitude_deg: d_psi,
+        distance_au: radius_au,
     }
 }
 
@@ -161,7 +171,10 @@ pub struct SolarPosition {
     pub apparent_solar_time_h: f64,
     /// Local mean time at this longitude (hours, 0..24).
     pub mean_solar_time_h: f64,
-    /// Clock minutes from local midnight; NaN in polar day/night.
+    /// Clock minutes from local midnight of the clock's current date, each
+    /// evaluated with the Sun's coordinates at that very event (so they do
+    /// not drift as the clock is scrubbed). Sunset can exceed 1440 and
+    /// sunrise can be negative. NaN in polar day/night.
     pub sunrise_clock_min: f64,
     pub sunset_clock_min: f64,
     pub solar_noon_clock_min: f64,
@@ -197,25 +210,8 @@ pub fn solar_position(jd: f64, lat_deg: f64, lon_deg: f64, tz_offset_h: f64) -> 
         alt_r.sin(),
     );
 
-    // Sunrise/sunset hour angle for zenith 90.833 deg (refraction + solar disc).
-    let lat_r = lat_deg.to_radians();
-    let decl_r = decl.to_radians();
-    let cos_h0 = (90.833_f64.to_radians().cos() - lat_r.sin() * decl_r.sin())
-        / (lat_r.cos() * decl_r.cos());
-    let solar_noon_clock_min = 720.0 - 4.0 * lon_deg - eot + 60.0 * tz_offset_h;
-    let (polar, sunrise, sunset, day_length) = if cos_h0 < -1.0 {
-        (PolarState::PolarDay, f64::NAN, f64::NAN, 1440.0)
-    } else if cos_h0 > 1.0 {
-        (PolarState::PolarNight, f64::NAN, f64::NAN, 0.0)
-    } else {
-        let h0 = cos_h0.acos().to_degrees();
-        (
-            PolarState::Normal,
-            solar_noon_clock_min - 4.0 * h0,
-            solar_noon_clock_min + 4.0 * h0,
-            8.0 * h0,
-        )
-    };
+    let (solar_noon_clock_min, sunrise, sunset, day_length, polar) =
+        day_events(jd, lat_deg, lon_deg, tz_offset_h);
 
     SolarPosition {
         declination_deg: decl,
@@ -234,6 +230,58 @@ pub fn solar_position(jd: f64, lat_deg: f64, lon_deg: f64, tz_offset_h: f64) -> 
         day_length_min: day_length,
         polar,
     }
+}
+
+/// Hour angle of sunrise/sunset for zenith 90.833 deg (refraction + solar
+/// disc). `Err` carries the polar state when the Sun does not cross it.
+fn rise_set_hour_angle(lat_deg: f64, decl_deg: f64) -> Result<f64, PolarState> {
+    let (lat, decl) = (lat_deg.to_radians(), decl_deg.to_radians());
+    let cos_h0 = (90.833_f64.to_radians().cos() - lat.sin() * decl.sin())
+        / (lat.cos() * decl.cos());
+    if cos_h0 < -1.0 {
+        Err(PolarState::PolarDay)
+    } else if cos_h0 > 1.0 {
+        Err(PolarState::PolarNight)
+    } else {
+        Ok(cos_h0.acos().to_degrees())
+    }
+}
+
+/// (solar noon, sunrise, sunset, day length, polar state) for the civil date
+/// the clock shows at `jd`, in clock minutes from that date's midnight.
+fn day_events(jd: f64, lat_deg: f64, lon_deg: f64, tz_offset_h: f64)
+    -> (f64, f64, f64, f64, PolarState) {
+    let clock_min = (jd + 0.5 + tz_offset_h / 24.0).rem_euclid(1.0) * 1440.0;
+    let jd_midnight = jd - clock_min / 1440.0;
+    let coords_at = |minute: f64| solar_coordinates(jd_midnight + minute / 1440.0);
+    let transit = |eot: f64| 720.0 - 4.0 * lon_deg - eot + 60.0 * tz_offset_h;
+    // The transit falling on this clock date (offsets far from the longitude,
+    // e.g. UTC+14 at 157 W, would otherwise land on a neighbouring day).
+    let noon_day = |m: f64| m.rem_euclid(1440.0);
+    let mut noon = noon_day(transit(coords_at(720.0).equation_of_time_min));
+    noon = noon_day(transit(coords_at(noon).equation_of_time_min));
+
+    let h0 = match rise_set_hour_angle(lat_deg, coords_at(noon).declination_deg) {
+        Ok(h0) => h0,
+        Err(state) => {
+            let length = if state == PolarState::PolarDay { 1440.0 } else { 0.0 };
+            return (noon, f64::NAN, f64::NAN, length, state);
+        }
+    };
+    // Re-evaluate declination and equation of time at each event. If the
+    // refinement tips over into polar day/night, keep the last good value.
+    let refine = |sign: f64| {
+        let mut minute = noon + sign * 4.0 * h0;
+        for _ in 0..4 {
+            let c = coords_at(minute);
+            let Ok(h) = rise_set_hour_angle(lat_deg, c.declination_deg) else { break };
+            let drift = norm180((transit(c.equation_of_time_min) - noon) / 4.0) * 4.0;
+            minute = noon + drift + sign * 4.0 * h;
+        }
+        minute
+    };
+    let (sunrise, sunset) = (refine(-1.0), refine(1.0));
+    (noon, sunrise, sunset, sunset - sunrise, PolarState::Normal)
 }
 
 /// Direction of the elevated celestial pole in ENU — the line a gnomon's

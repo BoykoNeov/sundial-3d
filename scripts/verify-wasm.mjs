@@ -57,6 +57,14 @@ check('Sydney Jan offset (AEDT)', ex.sundial_tz_offset(8, 2026, 1, 21, 720), 11,
 check('Sydney June offset (AEST)', ex.sundial_tz_offset(8, 2026, 6, 21, 720), 10, 0);
 check('Madrid June is DST', ex.sundial_tz_is_dst(1, 2026, 6, 21, 720), 1, 0);
 
+check('Madrid DST offset', ex.sundial_tz_dst_offset(1), 2, 0);
+
+// Eclipse of 2 Aug 2027 is total at Tarifa (max near 08:47 UTC).
+ex.sundial_moon(jd(2027, 8, 2, 8 + 47 / 60), 36.0143, -5.6044);
+b = [...buf()];
+check('Sun radius (deg)', b[155], 0.263, 0.002);
+if (!(b[156] > b[155])) { console.log('FAIL Moon should outsize the Sun'); failures++; }
+
 // Printable SVG plate through the ABI.
 {
   const len = ex.sundial_svg(42.6977, 23.3219, 0, 0, 200, 1, 1, 2, 180, 45, 1);

@@ -15,9 +15,11 @@
 //!  32..34 style             35..37 polar_axis        38..40 gnomon_base_point
 //!  41..43 gnomon_tip        44..46 base_shadow       47..49 tip_shadow
 //!  50 hour_line_count       then per line, from 51, stride 5:
-//!     hour, angle_from_noon_deg, valid, direction_u, direction_v
+//!     hour, angle_from_noon_deg, engraved, direction_u, direction_v
 //!     (direction in dial coordinates, so the view can draw the ray as
 //!      centre + r*(du*u + dv*v) in world space)
+//! 136 apparent altitude   137 refraction
+//! `sundial_moon` fills 140.. (see there); one call does not disturb the other.
 
 use crate::dial::{evaluate, DialConfig, DialType};
 use crate::solar::PolarState;
@@ -127,7 +129,7 @@ pub extern "C" fn sundial_evaluate(
         let o = 51 + i * 5;
         b[o] = line.hour;
         b[o + 1] = line.angle_from_noon_deg;
-        b[o + 2] = line.valid as i32 as f64;
+        b[o + 2] = line.engraved() as i32 as f64;
         b[o + 3] = line.direction.dot(f.u);
         b[o + 4] = line.direction.dot(f.v);
     }
@@ -309,6 +311,7 @@ pub extern "C" fn sundial_exotic_curve(
     wall_declination_deg: f64,
     plane_azimuth_deg: f64,
     plane_tilt_deg: f64,
+    gnomon_base: f64,
     kind: i32,
     hour: f64,
 ) -> usize {
@@ -317,6 +320,7 @@ pub extern "C" fn sundial_exotic_curve(
     cfg.wall_declination_deg = wall_declination_deg;
     cfg.plane_azimuth_deg = plane_azimuth_deg;
     cfg.plane_tilt_deg = plane_tilt_deg;
+    cfg.gnomon_base = gnomon_base;
     let kind = if kind == 0 {
         crate::dial::ExoticHours::Italian
     } else {
@@ -363,6 +367,8 @@ pub extern "C" fn sundial_moon(jd_utc: f64, lat_deg: f64, lon_deg: f64) {
         crate::moon::EclipseKind::Total => 2.0,
         crate::moon::EclipseKind::Annular => 3.0,
     };
+    b[155] = e.sun_radius_deg;
+    b[156] = e.moon_radius_deg;
 }
 
 /// JD of next eclipse maximum at a place, or NaN. Obscuration in buffer[152].
@@ -385,7 +391,7 @@ pub extern "C" fn sundial_zone_count() -> usize {
     crate::tz::zone_count()
 }
 
-/// Writes the zone name into the abbrev buffer; returns its length.
+/// Writes the zone name into the SVG buffer; returns its length.
 #[no_mangle]
 pub extern "C" fn sundial_zone_name(zone_id: i32) -> usize {
     let name = crate::tz::zone_name(zone_id).unwrap_or("");
@@ -401,4 +407,10 @@ pub extern "C" fn sundial_zone_name(zone_id: i32) -> usize {
 #[no_mangle]
 pub extern "C" fn sundial_tz_standard_offset(zone_id: i32) -> f64 {
     crate::tz::standard_offset_h(zone_id)
+}
+
+/// Present-day daylight-saving offset of a zone, or NaN if it has no DST.
+#[no_mangle]
+pub extern "C" fn sundial_tz_dst_offset(zone_id: i32) -> f64 {
+    crate::tz::dst_offset_h(zone_id).unwrap_or(f64::NAN)
 }

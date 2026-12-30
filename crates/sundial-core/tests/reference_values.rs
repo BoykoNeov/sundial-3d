@@ -422,8 +422,11 @@ fn spa_reference_vector_and_refraction() {
     approx(pos.declination_deg, -9.31434, 0.01, "SPA declination");
     approx(pos.azimuth_deg, 194.34024, 0.01, "SPA azimuth");
     approx(pos.apparent_altitude_deg, 39.88838, 0.02, "SPA apparent altitude");
-    // Refraction: ~0.57 deg at horizon, tiny at 45 deg, zero well below.
-    approx(sundial_core::solar::refraction_deg(0.0), 0.57, 0.03, "horizon refraction");
+    // Refraction is a function of the *geometric* altitude: 28.9' when that is
+    // zero, 34' where the refracted Sun appears on the horizon.
+    approx(sundial_core::solar::refraction_deg(0.0), 0.48, 0.01, "refraction at geometric 0");
+    approx(sundial_core::solar::refraction_deg(-0.575), 0.575, 0.01, "refraction at apparent 0");
+    assert!((0.0..1e-3).contains(&sundial_core::solar::refraction_deg(90.0)));
     assert!(sundial_core::solar::refraction_deg(45.0) < 0.02);
     assert_eq!(sundial_core::solar::refraction_deg(-5.0), 0.0);
     // Delta-T anchors.
@@ -514,10 +517,24 @@ fn italian_and_babylonian_hours() {
         let curve = exotic_hour_curve(&cfg, kind, hour);
         assert!(curve.len() > 40, "{kind:?} {hour} curve points: {}", curve.len());
     }
-    let curve = exotic_hour_curve(&cfg, ExoticHours::Italian, 18.0);
-    let (du, dv, _) = curve.iter().min_by(|a, b| a.2.abs().partial_cmp(&b.2.abs()).unwrap()).unwrap();
-    approx(*du, 0.0, 0.05, "Italian 18 equinox point du (noon line)");
-    assert!(*dv > 1.2, "Italian 18 equinox point near plate edge north: {dv}");
+    // At the equinox both families pass through the noon nodus shadow:
+    // u = 0, v = base + height * tan(latitude).
+    let frame = build_frame(&cfg);
+    let noon_v = frame.gnomon_tip.y + frame.gnomon_tip.z * 42.6977_f64.to_radians().tan();
+    for (kind, hour) in [(ExoticHours::Italian, 18.0), (ExoticHours::Babylonian, 6.0)] {
+        let curve = exotic_hour_curve(&cfg, kind, hour);
+        let (du, dv, _) = curve.iter().find(|p| p.2 == 0.0).unwrap();
+        approx(*du, 0.0, 1e-9, "equinox noon du");
+        approx(*dv, noon_v, 1e-9, "equinox noon dv");
+        // Hours from the horizon are great circles, so the lines are straight.
+        let (a, b) = (curve[0], curve[curve.len() - 1]);
+        for p in &curve {
+            let cross = (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0);
+            approx(cross / (b.0 - a.0).hypot(b.1 - a.1), 0.0, 1e-9, "straight exotic hour line");
+        }
+    }
+    // Before sunrise the Babylonian count continues from yesterday.
+    approx(exotic_hour_readings(3.0, 90.0).1, 21.0, 1e-9, "Babylonian before sunrise");
     // Polar day: no sunrise hour angle.
     assert!(sunrise_hour_angle(78.2232, 23.44).is_nan());
 }
@@ -551,12 +568,11 @@ fn moon_phase_age_and_correction() {
 #[test]
 fn eclipse_circumstances_and_finder() {
     use sundial_core::{eclipse_circumstances, next_eclipse, EclipseKind};
-    // Total eclipse 2024-04-08, Dallas (32.78, -96.80), ~18:40 UTC: totality.
-    let dallas = eclipse_circumstances(julian_day(2024, 4, 8, 18.67), 32.7767, -96.7970);
-    // Low-precision lunar theory: separation good to ~0.2 deg, so near
-    // totality the obscuration is approximate (0.91 here vs true 1.0).
-    assert!(dallas.obscuration > 0.85, "Dallas obscuration {}", dallas.obscuration);
-    assert!(matches!(dallas.kind, EclipseKind::Total | EclipseKind::Partial));
+    // Total eclipse 2024-04-08, Dallas (32.78, -96.80): totality
+    // from 18:40:43 to 18:44:33 UTC.
+    let dallas = eclipse_circumstances(julian_day(2024, 4, 8, 18.71), 32.7767, -96.7970);
+    approx(dallas.obscuration, 1.0, 1e-9, "Dallas obscuration");
+    assert_eq!(dallas.kind, EclipseKind::Total);
     // Same instant in Sofia: night, no eclipse geometry.
     let sofia = eclipse_circumstances(julian_day(2024, 4, 8, 18.67), 42.6977, 23.3219);
     assert_eq!(sofia.obscuration, 0.0);
@@ -611,4 +627,167 @@ fn igrf_historical_declination() {
     let before = sundial_core::magnetic_declination(42.6977, 23.3219, 2024.9);
     let after = sundial_core::magnetic_declination(42.6977, 23.3219, 2025.1);
     approx(before, after, 0.15, "IGRF/WMM continuity");
+}
+
+#[test]
+fn moon_matches_meeus_worked_example() {
+    // Meeus example 47.a: 1992-04-12 0h TD. Apparent longitude 133.167265,
+    // latitude -3.229126, distance 368409.7 km, RA 134.688470, dec 13.768368.
+    let jd_tt = 2448724.5;
+    let jd = jd_tt - sundial_core::solar::delta_t_seconds(jd_tt) / 86400.0;
+    let m = sundial_core::moon_position(jd, 0.0, 0.0);
+    approx(m.ecliptic_longitude_deg, 133.167265, 0.002, "Moon longitude");
+    approx(m.ecliptic_latitude_deg, -3.229126, 0.001, "Moon latitude");
+    approx(m.distance_km, 368409.7, 10.0, "Moon distance");
+    approx(m.right_ascension_deg, 134.688470, 0.002, "Moon right ascension");
+    approx(m.declination_deg, 13.768368, 0.002, "Moon declination");
+}
+
+#[test]
+fn eclipse_finder_matches_ephemeris() {
+    // Greatest visible obscuration, cross-checked with PyEphem (magnitudes)
+    // for the eclipses of 2026-2030.
+    use sundial_core::{eclipse_circumstances, next_eclipse, EclipseKind};
+    let mut jd = julian_day(2026, 1, 1, 0.0);
+    for (want_jd, want_mag) in [
+        (julian_day(2026, 8, 12, 18.0 + 32.2 / 60.0), 0.999), // a hair short of total
+        (julian_day(2027, 8, 2, 8.0 + 51.4 / 60.0), 0.880),
+        (julian_day(2028, 1, 26, 16.0 + 55.8 / 60.0), 0.903),
+        (julian_day(2030, 6, 1, 5.0 + 6.8 / 60.0), 0.716),
+    ] {
+        // 2027-02-06 is a sliver (<1%) in Madrid and is skipped by the finder.
+        let (max, obsc) = next_eclipse(jd, 40.4168, -3.7038).expect("eclipse");
+        approx((max - want_jd) * 1440.0, 0.0, 2.0, "Madrid eclipse maximum, minutes");
+        let e = eclipse_circumstances(max, 40.4168, -3.7038);
+        approx(e.magnitude, want_mag, 0.01, "Madrid eclipse magnitude");
+        approx(e.obscuration, obsc, 1e-9, "finder obscuration");
+        jd = max + 0.3;
+    }
+    // Tarifa 2027 is total; the 2026-08-12 maximum in Sofia is below the
+    // horizon but the partial phase is visible at sunset.
+    let (jd, _) = next_eclipse(julian_day(2027, 7, 1, 0.0), 36.0143, -5.6044).unwrap();
+    assert_eq!(eclipse_circumstances(jd, 36.0143, -5.6044).kind, EclipseKind::Total);
+    let (jd, _) = next_eclipse(julian_day(2026, 1, 1, 0.0), 42.6977, 23.3219).unwrap();
+    approx(jd, julian_day(2026, 8, 12, 17.5), 0.02, "Sofia sunset eclipse");
+}
+
+#[test]
+fn sunrise_does_not_depend_on_the_clock() {
+    // Tromso near the equinox: declination moves fast enough that using the
+    // current instant's value shifted sunrise by minutes through the day.
+    // Reference (PyEphem, upper limb with 34' refraction): 05:44.2, 18:01.7.
+    for clock_h in [0.5, 12.0, 23.5] {
+        let p = solar_position(julian_day(2026, 3, 20, clock_h - 1.0), 69.6, 18.9, 1.0);
+        approx(p.sunrise_clock_min, 344.17, 0.2, "Tromso sunrise");
+        approx(p.sunset_clock_min, 1081.71, 0.2, "Tromso sunset");
+        approx(p.solar_noon_clock_min, 711.85, 0.2, "Tromso solar noon");
+    }
+    // Kiritimati (157 W on UTC+14): noon must land on the clock's own day.
+    let p = solar_position(julian_day(2026, 4, 1, 12.0 - 14.0), 1.87, -157.4, 14.0);
+    approx(p.solar_noon_clock_min, 753.6, 0.2, "Kiritimati solar noon");
+}
+
+#[test]
+fn readings_outside_painted_hours_are_not_guessed() {
+    // 66 N, midsummer evening: the last line is 20:00 apparent. Past it the
+    // dial has nothing to read; it must not report the nearest line instead.
+    let cfg = DialConfig::new(66.0, 0.0);
+    for minute in 0..180 {
+        let ev = evaluate(julian_day(2026, 6, 21, 19.5 + minute as f64 / 60.0), 0.0, &cfg);
+        let read = ev.shadow.indicated_solar_time_h;
+        if read.is_finite() {
+            approx(read, ev.solar.apparent_solar_time_h, 0.02, "late reading");
+        } else {
+            assert!(ev.solar.apparent_solar_time_h > 20.0);
+        }
+    }
+}
+
+#[test]
+fn plate_parallel_to_the_axis_has_no_hour_lines() {
+    // Due-east wall, and a horizontal dial on the equator: a centre gnomon
+    // lies in the plate and every hour line coincides. No fake reading.
+    let mut east = DialConfig::new(42.7, 23.3);
+    east.dial_type = DialType::Vertical;
+    east.wall_declination_deg = -90.0;
+    let ev = evaluate(julian_day(2026, 6, 21, 6.0), 3.0, &east);
+    assert!(ev.shadow.valid && ev.shadow.indicated_solar_time_h.is_nan());
+    assert!(ev.frame.hour_lines.iter().all(|l| !l.valid));
+    let ev = evaluate(julian_day(2026, 6, 21, 15.0), 0.0, &DialConfig::new(0.0, 0.0));
+    assert!(ev.shadow.indicated_solar_time_h.is_nan());
+}
+
+#[test]
+fn only_hours_the_sun_can_reach_are_engraved() {
+    let mut wall = DialConfig::new(42.7, 23.3);
+    wall.dial_type = DialType::Vertical;
+    let hours: Vec<f64> = build_frame(&wall).hour_lines.iter()
+        .filter(|l| l.engraved()).map(|l| l.hour).collect();
+    assert_eq!((hours[0], *hours.last().unwrap()), (6.0, 18.0), "south wall");
+    assert!(build_frame(&DialConfig::new(42.7, 23.3)).hour_lines.iter().all(|l| l.engraved()));
+}
+
+#[test]
+fn analemmatic_dial_reads_true_in_the_tropics() {
+    for lat in [-23.0, -10.0, 0.0, 5.0, 18.0] {
+        for (month, day) in [(3, 1), (6, 21), (12, 21)] {
+            for h in 7..=17 {
+                let mut cfg = DialConfig::new(lat, 0.0);
+                cfg.dial_type = DialType::Analemmatic;
+                let ev = evaluate(julian_day(2026, month, day, h as f64), 0.0, &cfg);
+                assert!(ev.shadow.valid);
+                approx(ev.shadow.indicated_solar_time_h, ev.solar.apparent_solar_time_h, 0.01,
+                       &format!("lat {lat} {month}/{day} {h}h"));
+            }
+        }
+    }
+}
+
+#[test]
+fn timezones_beyond_the_table() {
+    use sundial_core::tz::{dst_offset_h, standard_offset_h, zone_count, zone_name};
+    use sundial_core::{abbrev_for_local, offset_for_local};
+    let id = |name: &str| (0..zone_count() as i32).find(|&i| zone_name(i) == Some(name)).unwrap();
+    // Every zone, not just the first 13, keeps its DST pattern after 2034.
+    for (name, y, m, d, want, ab) in [
+        ("Europe/Paris", 2040, 7, 1, 2.0, "CEST"),
+        ("Europe/Paris", 2040, 3, 24, 1.0, "CET"),   // last Sunday is the 25th
+        ("Europe/Paris", 2040, 3, 26, 2.0, "CEST"),
+        ("America/Chicago", 2045, 7, 1, -5.0, "CDT"),
+        ("America/Santiago", 2040, 7, 1, -4.0, "-04"),
+        ("Asia/Kolkata", 2040, 7, 1, 5.5, "IST"),
+        ("Pacific/Auckland", 2050, 1, 1, 13.0, "NZDT"),
+    ] {
+        let z = id(name);
+        approx(offset_for_local(z, y, m, d, 720.0).0, want, 1e-9, &format!("{name} {y}-{m}-{d}"));
+        assert_eq!(abbrev_for_local(z, y, m, d, 720.0), ab, "{name} {y}-{m}-{d}");
+    }
+    // No daylight saving in 1850.
+    assert!(!offset_for_local(id("Europe/Madrid"), 1850, 7, 1, 720.0).1);
+    assert_eq!(dst_offset_h(id("Asia/Kolkata")), None);
+    assert_eq!(dst_offset_h(id("Australia/Lord_Howe")), Some(11.0));
+    approx(standard_offset_h(id("Australia/Lord_Howe")), 10.5, 1e-9, "Lord Howe standard");
+}
+
+#[test]
+fn plate_text_is_right() {
+    use sundial_core::{generate_svg_with_options, SvgOptions};
+    let mut cfg = DialConfig::new(42.6977, 23.3219);
+    cfg.dial_type = DialType::Equatorial;
+    let svg = generate_svg_with_options(&cfg, 200.0, SvgOptions {
+        zodiac_curves: true, clock_tz_offset_h: Some(5.5), ..Default::default()
+    });
+    // The equator plane stands at the co-latitude, not the latitude.
+    assert!(svg.contains("47.3\u{b0} from horizontal"));
+    assert!(svg.contains("UTC+5.5"));
+    let svg = generate_svg_with_options(&DialConfig::new(42.6977, 23.3219), 200.0, SvgOptions {
+        zodiac_curves: true, ..Default::default()
+    });
+    assert!(svg.contains("\u{264a}\u{264c} Gemini/Leo") && svg.contains("\u{2649}\u{264d} Taurus/Virgo"));
+}
+
+#[test]
+fn magnetic_declination_at_the_pole_is_the_meridian_limit() {
+    let near = sundial_core::magnetic_declination(89.9, 0.0, 2026.0);
+    approx(sundial_core::magnetic_declination(90.0, 0.0, 2026.0), near, 1.0, "pole");
 }

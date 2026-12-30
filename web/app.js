@@ -20,24 +20,11 @@ const F = {
   moonAlt: 140, moonAz: 141, moonIllum: 142, moonAge: 143, moonCorr: 144,
   moonClassic: 145, moonReading: 146, moonVec: 147, moonDist: 150,
   eclipseSep: 151, eclipseObsc: 152, eclipseMag: 153, eclipseKind: 154,
+  sunRadius: 155, moonRadius: 156,
 };
 
-// Zone ids mirror crates/sundial-core/src/tz.rs (ZONES). -1 = manual offset.
-const ZONES = [
-  ['UTC', 'UTC', 'UTC', 0],
-  ['Europe/Madrid', 'CET', 'CEST', 1],
-  ['Europe/Sofia', 'EET', 'EEST', 2],
-  ['Europe/London', 'GMT', 'BST', 0],
-  ['Atlantic/Reykjavik', 'GMT', 'GMT', 0],
-  ['Africa/Cairo', 'EET', 'EEST', 2],
-  ['America/Guayaquil', 'ECT', 'ECT', -5],
-  ['Asia/Singapore', 'SGT', 'SGT', 8],
-  ['Australia/Sydney', 'AEST', 'AEDT', 10],
-  ['Africa/Johannesburg', 'SAST', 'SAST', 2],
-  ['Arctic/Longyearbyen', 'CET', 'CEST', 1],
-  ['America/New_York', 'EST', 'EDT', -5],
-  ['Pacific/Auckland', 'NZST', 'NZDT', 12],
-];
+// Zone ids index the core's zone table; the first 13 are fixed, so presets can
+// use them before the module has loaded. -1 = manual offset.
 const PRESETS = [
   { name: 'Sofia', lat: 42.6977, lon: 23.3219, tz: 3 , zone: 2},
   { name: 'Madrid', lat: 40.4168, lon: -3.7038, tz: 2 , zone: 1},
@@ -53,6 +40,7 @@ const PRESETS = [
   { name: 'North Pole', lat: 90, lon: 0, tz: 0 , zone: 0},
   { name: 'South Pole', lat: -90, lon: 0, tz: 0 , zone: 0},
 ];
+const GNOMON_BASE = 0.6; // plate radius is 1.65; keeps most noon shadows on it
 const PALETTE = ['#e8a33d', '#4fc3d9', '#b48ce8', '#7fd98c', '#e87a9a', '#d9d24f'];
 
 let nextId = 1;
@@ -60,7 +48,7 @@ function makeDial(preset, type = 0) {
   return {
     id: nextId++, name: preset.name, lat: preset.lat, lon: preset.lon, tz: preset.tz,
     zone: preset.zone ?? -1,
-    type, azimuth: 0, wall: 0, tilt: 0, magnetic: 0, planeAz: 180, planeTilt: 45,
+    type, azimuth: 0, wall: 0, tilt: 0, magnetic: 0, magneticAuto: false, planeAz: 180, planeTilt: 45,
     gnomonLock: true, gnomonAngle: Math.abs(preset.lat),
   };
 }
@@ -71,7 +59,9 @@ const state = {
   show: { sunpath: true, analemma: true, numerals: true, compass: true, labels: true, webgl: true, clockcurves: false, exotic: false, moon: true },
   clockBasis: 'std',
   penumbra: 1, // Sun-disc size multiplier (1 = physical)
-  cam: { yaw: 28, pitch: 38, dist: 11.5 },
+  cam: null, // set to homeCam() below, once the bench constants exist
+  focus: false, // camera on the selected dial instead of the whole bench
+  chartMetric: 'eot',
   playing: null, // 'day' | 'year'
 };
 const selected = () => state.dials.find(d => d.id === state.selectedId) || state.dials[0];
@@ -96,8 +86,9 @@ async function loadWasm() {
     `Rust core running in WebAssembly (${(bytes.byteLength / 1024).toFixed(0)} KiB)`;
 }
 
-/** Effective UTC offset for a dial on a date: DST-aware via the Rust core,
- *  or the manual offset when zone is -1. Date A and B can differ. */
+const escapeHtml = str => String(str).replace(/[&<>"']/g,
+  c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
 const zoneNameCache = new Map();
 function zoneName(id) {
   if (id < 0) return 'manual';
@@ -109,9 +100,18 @@ function zoneName(id) {
   return zoneNameCache.get(id);
 }
 
+/** UTC+05:45 style; seconds only for local-mean-time eras. */
+function fmtOffset(h) {
+  const t = Math.round(Math.abs(h) * 3600), pad = x => String(x).padStart(2, '0');
+  const m = Math.floor(t / 60) % 60, sec = t % 60;
+  return `UTC${h < 0 ? '−' : '+'}${Math.floor(t / 3600)}${m || sec ? ':' + pad(m) : ''}${sec ? ':' + pad(sec) : ''}`;
+}
+
+/** Effective UTC offset for a dial on a date: DST-aware via the Rust core,
+ *  or the manual offset when zone is -1. Date A and B can differ. */
 function tzFor(dial, dateStr, clockMin) {
   if (dial.zone === undefined || dial.zone < 0)
-    return { offset: dial.tz, dst: false, abbr: `UTC${dial.tz >= 0 ? '+' : ''}${dial.tz}` };
+    return { offset: dial.tz, dst: false, abbr: 'manual' };
   const [y, m, d] = dateStr.split('-').map(Number);
   const offset = wasm.sundial_tz_offset(dial.zone, y, m, d, clockMin);
   const dst = !!wasm.sundial_tz_is_dst(dial.zone, y, m, d, clockMin);
@@ -121,23 +121,22 @@ function tzFor(dial, dateStr, clockMin) {
   return { offset, dst, abbr, zoneName: zoneName(dial.zone) };
 }
 
-/** Fixed offset the engraved clock-time curves assume for this dial. */
-/** Effective magnetic declination: WMM2025 model or the manual slider. */
-function effMagnetic(dial) {
-  if (!dial.magneticAuto || !wasm) return dial.magnetic;
-  const [y, m, d] = state.dateA.split('-').map(Number);
-  const year = y + ((m - 1) * 30.44 + d) / 365.25;
-  return wasm.sundial_magnetic_declination(dial.lat, dial.lon, year);
+/** WMM2025 / IGRF-14 magnetic declination at the dial on a date. */
+function modelMagnetic(dial, dateStr) {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  return wasm.sundial_magnetic_declination(dial.lat, dial.lon, y + ((m - 1) * 30.44 + d) / 365.25);
 }
+/** Alignment error from trusting a compass: the model's value when the dial
+ *  is "aligned by compass", otherwise the manual slider. */
+const effMagnetic = (dial, dateStr) =>
+  dial.magneticAuto ? modelMagnetic(dial, dateStr) : dial.magnetic;
 
+/** Fixed offset the engraved clock-time curves assume for this dial. */
 function clockCurveTz(dial) {
-  const std = (dial.zone === undefined || dial.zone < 0) ? dial.tz
-    : dial.zone < ZONES.length ? ZONES[dial.zone][3]
+  if (dial.zone < 0) return dial.tz;
+  const dst = wasm.sundial_tz_dst_offset(dial.zone);
+  return state.clockBasis === 'dst' && Number.isFinite(dst) ? dst
     : wasm.sundial_tz_standard_offset(dial.zone);
-  if (state.clockBasis !== 'dst') return std;
-  const hasDst = dial.zone >= 0 && (dial.zone >= ZONES.length
-    ? true : ZONES[dial.zone][1] !== ZONES[dial.zone][2]);
-  return hasDst ? std + 1 : std;
 }
 const clockCurveCache = new Map();
 function clockCurves(dial) {
@@ -146,10 +145,11 @@ function clockCurves(dial) {
   const key = [dial.lat, dial.lon, dial.type, dial.wall, dial.planeAz ?? 180,
                dial.planeTilt ?? 45, tz, year].join('|');
   if (clockCurveCache.has(key)) return clockCurveCache.get(key);
+  if (clockCurveCache.size > 40) clockCurveCache.clear();
   const curves = [];
   for (let hour = 6; hour <= 18; hour++) {
     const n = wasm.sundial_clock_curve(dial.lat, dial.lon, dial.type, dial.wall,
-      dial.planeAz ?? 180, dial.planeTilt ?? 45, 1.0, hour, tz, year);
+      dial.planeAz ?? 180, dial.planeTilt ?? 45, GNOMON_BASE, hour, tz, year);
     const buf = new Float64Array(wasm.memory.buffer, wasm.sundial_clock_curve_ptr(), n * 3);
     const pts = [];
     for (let i = 0; i < n; i++) pts.push([buf[i * 3], buf[i * 3 + 1], buf[i * 3 + 2]]);
@@ -164,12 +164,13 @@ function exoticCurves(dial) {
   const key = [dial.lat, dial.lon, dial.type, dial.wall, dial.planeAz ?? 180,
                dial.planeTilt ?? 45].join('|');
   if (exoticCache.has(key)) return exoticCache.get(key);
+  if (exoticCache.size > 40) exoticCache.clear();
   const curves = [];
   for (const [kind, from, to, color, prefix] of
        [[0, 12, 23, '#b03a2e', 'I'], [1, 1, 14, '#6c3483', 'B']]) {
     for (let hour = from; hour <= to; hour++) {
       const n = wasm.sundial_exotic_curve(dial.lat, dial.lon, dial.type, dial.wall,
-        dial.planeAz ?? 180, dial.planeTilt ?? 45, kind, hour);
+        dial.planeAz ?? 180, dial.planeTilt ?? 45, GNOMON_BASE, kind, hour);
       const buf = new Float64Array(wasm.memory.buffer, wasm.sundial_clock_curve_ptr(), n * 3);
       const pts = [];
       for (let i = 0; i < n; i++) pts.push([buf[i * 3], buf[i * 3 + 1], buf[i * 3 + 2]]);
@@ -185,13 +186,14 @@ function jdUtc(dateStr, clockMin, tz) {
   return Date.UTC(y, m - 1, d) / 86400000 + 2440587.5 + (clockMin - tz * 60) / 1440;
 }
 
-/** Evaluate one dial at one date/clock through the Rust core. */
-function evaluate(dial, dateStr, clockMin) {
+/** Evaluate one dial at one date/clock through the Rust core. The Moon and
+ *  eclipse part is optional: curves over a day or year do not need it. */
+function evaluate(dial, dateStr, clockMin, withMoon = true) {
   const tz = tzFor(dial, dateStr, clockMin);
   wasm.sundial_evaluate(
     jdUtc(dateStr, clockMin, tz.offset), tz.offset, dial.lat, dial.lon, dial.type,
-    dial.azimuth, dial.wall, dial.tilt, effMagnetic(dial),
-    dial.gnomonLock ? NaN : dial.gnomonAngle, 1.0,
+    dial.azimuth, dial.wall, dial.tilt, effMagnetic(dial, dateStr),
+    dial.gnomonLock ? NaN : dial.gnomonAngle, GNOMON_BASE,
     dial.planeAz ?? 180, dial.planeTilt ?? 45,
   );
   const b = new Float64Array(wasm.memory.buffer, wasm.sundial_buffer_ptr(), wasm.sundial_buffer_len());
@@ -214,6 +216,7 @@ function evaluate(dial, dateStr, clockMin) {
     polarAxis: vec(F.polarAxis), basePt: vec(F.basePt), tip: vec(F.tip),
     baseShadow: vec(F.baseShadow), tipShadow: vec(F.tipShadow), hours,
   };
+  if (!withMoon) return result;
   wasm.sundial_moon(jdUtc(dateStr, clockMin, tz.offset), dial.lat, dial.lon);
   const mb = new Float64Array(wasm.memory.buffer, wasm.sundial_buffer_ptr(), wasm.sundial_buffer_len());
   result.moon = {
@@ -222,6 +225,7 @@ function evaluate(dial, dateStr, clockMin) {
     vec: [mb[F.moonVec], mb[F.moonVec + 1], mb[F.moonVec + 2]], dist: mb[F.moonDist],
     eclipseSep: mb[F.eclipseSep], eclipseObsc: mb[F.eclipseObsc],
     eclipseMag: mb[F.eclipseMag], eclipseKind: mb[F.eclipseKind],
+    sunRadius: mb[F.sunRadius], moonRadius: mb[F.moonRadius],
   };
   return result;
 }
@@ -235,27 +239,40 @@ const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a
 const norm = a => { const l = Math.hypot(...a) || 1; return mul(a, 1 / l); };
 const len = a => Math.hypot(...a);
 
-/* ---------------- renderer ---------------- */
+/* ---------------- shared scene geometry ---------------- */
 const canvas = document.getElementById('scene');
 const glCanvas = document.getElementById('glscene');
 const ctx = canvas.getContext('2d');
-let view = null; // projection closure, rebuilt each frame
+let view = null; // camera of the current frame
 
+const DIAL_SPACING = 4.7;
+const SKY_R = 3.2;          // radius of the little sky dome around each dial
+const PLATE_R = 1.65;       // disc radius; wall plates are 3.3 x 2.5
+const WALL_HALF = [1.65, 1.25];
+const PLATE_THICKNESS = 0.07;
+const SUN_BALL_R = 0.17;
+
+/** Distance at which the whole bench fits the frame. */
+const fitDistance = n => Math.max(8.8, ((n - 1) / 2 * DIAL_SPACING + 2.7) / 0.4);
+const homeCam = () => ({ yaw: 20, pitch: 40, dist: fitDistance(state.dials.length) });
+state.cam = homeCam();
+const benchX = index => (index - (state.dials.length - 1) / 2) * DIAL_SPACING;
+
+/** One camera for both renderers, picking and the text overlay. */
 function buildView(w, h) {
   const { yaw, pitch, dist } = state.cam;
   const yr = yaw * Math.PI / 180, pr = pitch * Math.PI / 180;
-  const target = [0, 0, 0.7];
+  const focusIdx = state.focus ? state.dials.findIndex(d => d.id === selected().id) : -1;
+  const target = focusIdx >= 0 ? [benchX(focusIdx), 0, 1.0] : [0, 0, 0.7];
   // Eye sits south-east of the bench by default, looking north-west-ish,
   // so a northern dial's noon line points away/up-screen.
-  const eye = add(target, [Math.sin(yr) * Math.cos(pr), -Math.cos(yr) * Math.cos(pr), Math.sin(pr)].map(x => x * dist));
+  const eye = add(target, mul([Math.sin(yr) * Math.cos(pr), -Math.cos(yr) * Math.cos(pr), Math.sin(pr)], dist));
   const fwd = norm(sub(target, eye));
-  let right = cross(fwd, [0, 0, 1]);
-  if (len(right) < 1e-6) right = [1, 0, 0]; // looking straight down
-  right = norm(right);
+  const right = norm(cross(fwd, [0, 0, 1]));
   const up = cross(right, fwd);
   const focal = Math.min(w, h * 1.5) * 1.05;
   return {
-    eye,
+    eye, fwd, right, up, focal, w, h,
     project(p) {
       const d = sub(p, eye);
       const z = dot(d, fwd);
@@ -263,6 +280,183 @@ function buildView(w, h) {
       return { x: w / 2 + dot(d, right) * focal / z, y: h / 2 - dot(d, up) * focal / z, z };
     },
   };
+}
+/** Same camera as a column-major clip-space matrix. */
+function viewMatrix(v) {
+  const near = 0.1, far = 200;
+  const row = (axis, k) => [axis[0] * k, axis[1] * k, axis[2] * k, -dot(axis, v.eye) * k];
+  const X = row(v.right, 2 * v.focal / v.w), Y = row(v.up, 2 * v.focal / v.h), W = row(v.fwd, 1);
+  const a = (far + near) / (far - near), b = -2 * far * near / (far - near);
+  const Z = W.map((x, i) => x * a + (i === 3 ? b : 0));
+  const out = new Float32Array(16);
+  for (let c = 0; c < 4; c++) [X, Y, Z, W].forEach((r, i) => { out[c * 4 + i] = r[c]; });
+  return out;
+}
+
+const insidePlate = (dial, du, dv, margin = 0) => dial.type === 1
+  ? Math.abs(du) <= WALL_HALF[0] - margin && Math.abs(dv) <= WALL_HALF[1] - margin
+  : Math.hypot(du, dv) <= PLATE_R - margin;
+
+/** Split [x, y, t, ...] samples into drawable runs: a jump in t (Sun down,
+ *  DST change) or a point off the plate ends a run, so no false chords. */
+function splitRuns(pts, maxStep, keep = () => true, tAt = 2) {
+  const out = [];
+  let last = NaN;
+  for (const p of pts) {
+    if (!keep(p)) continue;
+    if (!(Math.abs(p[tAt] - last) <= maxStep)) out.push([]);
+    out[out.length - 1].push(p);
+    last = p[tAt];
+  }
+  return out.filter(run => run.length > 1);
+}
+
+/** Where a dial stands and what holds it up. Tilted plates are raised to
+ *  clear the ground and carried on a slim post that stays behind the face. */
+function dialLayout(dial, index, normal) {
+  const x = benchX(index);
+  if (dial.type === 1) return { O: [x, 0, 1.6], post: null };
+  const slope = Math.sqrt(Math.max(0, 1 - normal[2] * normal[2]));
+  const O = [x, 0, Math.max(0.58, PLATE_R * slope + 0.14)];
+  if (slope < 0.1) return { O, post: { c: [x, 0], hw: 0.62, top: O[2] - PLATE_THICKNESS } };
+  const hw = 0.13;
+  const back = PLATE_THICKNESS + hw * (Math.abs(normal[0]) + Math.abs(normal[1]));
+  const c = sub(O, mul(normal, back));
+  return { O, post: { c: [c[0], c[1]], hw, top: Math.max(0.1, c[2]), plinth: true } };
+}
+
+function plateRim(dial, onFace, lift = 0) {
+  if (dial.type === 1) {
+    const [a, b] = WALL_HALF;
+    return [[-a, -b], [a, -b], [a, b], [-a, b]].map(([du, dv]) => onFace(du, dv, lift));
+  }
+  return Array.from({ length: 72 }, (_, k) => {
+    const t = k / 72 * 2 * Math.PI;
+    return onFace(PLATE_R * Math.cos(t), PLATE_R * Math.sin(t), lift);
+  });
+}
+
+/** Portion of the shadow line from p0 to p1 (dial-local ENU) on the plate. */
+function clipToPlate(dial, e, p0, p1) {
+  const inside = p => insidePlate(dial, dot(p, e.u), dot(p, e.v), 0.02);
+  if (inside(p1)) return { end: p1, whole: true };
+  let lo = 0, hi = 1;
+  for (let i = 0; i < 24; i++) {
+    const mid = (lo + hi) / 2;
+    if (inside(add(p0, mul(sub(p1, p0), mid)))) lo = mid; else hi = mid;
+  }
+  return { end: add(p0, mul(sub(p1, p0), lo)), whole: false };
+}
+
+/** Bounded memo: these are recomputed only when their inputs change. */
+function memo(limit, compute) {
+  const cache = new Map();
+  return (key, ...args) => {
+    if (cache.has(key)) return cache.get(key);
+    if (cache.size >= limit) cache.clear();
+    const value = compute(...args);
+    cache.set(key, value);
+    return value;
+  };
+}
+const sunPathMemo = memo(60, dial => {
+  const pts = [];
+  for (let m = 0; m <= 1440; m += 15) {
+    const e = evaluate(dial, state.dateA, m, false);
+    if (e.apparentAlt > -1) pts.push([...mul(e.sun, SKY_R), m]);
+  }
+  return splitRuns(pts, 15, undefined, 3);
+});
+const sunPath = dial => sunPathMemo(
+  [dial.lat, dial.lon, dial.zone, dial.tz, state.dateA].join('|'), dial);
+
+/** Nodus shadow at the current clock time, every third day of the year, in
+ *  dial coordinates. Broken where DST changes: the figure-8 jumps there. */
+const analemmaMemo = memo(60, dial => {
+  const year = Number(state.dateA.slice(0, 4)), pts = [];
+  let t = 0, offset = null;
+  for (let doy = 0; doy <= 366; doy += 3) {
+    const ds = new Date(Date.UTC(year, 0, 1 + doy)).toISOString().slice(0, 10);
+    const e = evaluate(dial, ds, state.clockMin, false);
+    t += offset !== null && e.tz.offset !== offset ? 100 : 3;
+    offset = e.tz.offset;
+    if (e.shadowValid) pts.push([dot(e.tipShadow, e.u), dot(e.tipShadow, e.v), t]);
+  }
+  return splitRuns(pts, 3, p => insidePlate(dial, p[0], p[1]));
+});
+const analemma = dial => analemmaMemo([JSON.stringify(dial), dial.magneticAuto ? state.dateA : state.dateA.slice(0, 4),
+  state.clockMin].join('|'), dial);
+
+/** Engraved curve families of the selected dial, clipped to its plate:
+ *  [{ runs, color, label, at }]. */
+function engravedCurves(dial) {
+  const out = [];
+  const on = p => insidePlate(dial, p[0], p[1]);
+  const labelAt = (pts, score) => pts.filter(p => insidePlate(dial, p[0], p[1], 0.12))
+    .reduce((best, p) => !best || score(p) < score(best) ? p : best, null);
+  if (state.show.clockcurves)
+    for (const c of clockCurves(dial))
+      out.push({ runs: splitRuns(c.pts, 1, on), color: '#0e7a65', width: 1.8, label: String(c.hour),
+        at: labelAt(c.pts, p => Math.abs(p[2] - 80)) });
+  if (state.show.exotic)
+    for (const c of exoticCurves(dial))
+      out.push({ runs: splitRuns(c.pts, 0.9, on), color: c.color, width: 1.3, label: c.label,
+        // Italian and Babylonian lines cross: number them at opposite ends.
+        at: labelAt(c.pts, p => c.label[0] === 'B' ? p[2] : -p[2]) });
+  return out;
+}
+
+/** Magnetic north to show on the rose: the offset the dial is set to if it
+ *  has one, otherwise the model's value for the place and date. */
+const roseMagnetic = dial => effMagnetic(dial, state.dateA) || modelMagnetic(dial, state.dateA);
+
+/** Is the plate lit by the Moon alone, brightly enough to read? */
+const moonlit = e => e.alt < -4 && e.moon.alt > 0 && e.moon.illum > 0.25 && dot(e.moon.vec, e.normal) > 0.05;
+const eclipsed = e => e.above && e.moon.eclipseObsc > 0.002;
+
+/** Moon disc over the enlarged Sun ball, as seen from the dial: the true
+ *  offset, magnified like the ball itself, laid in the screen plane. */
+function moonOverSun(e, ballRadius) {
+  const k = ballRadius / (e.moon.sunRadius * Math.PI / 180);
+  const east = norm(cross(e.sun, [0, 0, 1])); // rightward when facing the Sun
+  const upward = cross(east, e.sun);
+  const d = sub(e.moon.vec, e.sun);
+  return {
+    offset: add(mul(view.right, dot(d, east) * k), mul(view.up, dot(d, upward) * k)),
+    radius: ballRadius * e.moon.moonRadius / e.moon.sunRadius,
+  };
+}
+
+/** Why there is no usable shadow, or '' when there is one. */
+function shadowProblem(e) {
+  if (e.shadowValid) return '';
+  if (e.polar === -1 && !e.above) return 'polar night';
+  if (!e.above) return moonlit(e) ? 'night — moonlight only' : 'night — no shadow';
+  return 'Sun behind the face';
+}
+
+function skyColors(e) {
+  const day = clamp((e.alt + 6) / 30, 0, 1);
+  const dim = 1 - 0.75 * (e.moon.eclipseObsc || 0) * (e.above ? 1 : 0);
+  const dusk = clamp(1 - Math.abs(e.alt - 1) / 9, 0, 1) * dim;
+  const zenith = mixRgb('#0a1020', '#5e9fd4', day * dim);
+  const horizon = mixRgb('#18203a', '#dbe9f1', day * dim)
+    .map((v, i) => v + ([0.93, 0.56, 0.30][i] - v) * dusk * 0.65);
+  return { day, dim, zenith, horizon };
+}
+
+const RENDER = { queued: false };
+/** Coalesce bursts of pointer events into one frame. */
+function requestRender() {
+  if (typeof requestAnimationFrame !== 'function') { render(); return; }
+  if (RENDER.queued) return;
+  RENDER.queued = true;
+  requestAnimationFrame(() => { RENDER.queued = false; render(); });
+}
+
+function sizeCanvas(c, w, h, dpr) {
+  const cw = Math.max(1, Math.round(w * dpr)), ch = Math.max(1, Math.round(h * dpr));
+  if (c.width !== cw || c.height !== ch) { c.width = cw; c.height = ch; }
 }
 
 function render() {
@@ -273,339 +467,256 @@ function render() {
     b: state.compare ? evaluate(d, state.dateB, state.clockMin) : null,
   }));
   const selEval = evals.find(e => e.dial.id === state.selectedId) || evals[0];
-  if (state.show.webgl && glReady()) renderGL(evals, selEval);
-  else render2D(evals, selEval);
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  view = buildView(w, h);
+  if (state.show.webgl && glReady()) renderGL(evals, selEval, w, h);
+  else render2D(evals, selEval, w, h);
   updateReadout(selEval);
   syncOutputs(selEval);
-  drawMap();
+  drawMap(selEval.a);
   drawChart();
 }
 
-function render2D(evals, selEval) {
-  glCanvas.style.display = 'none';
-  canvas.style.display = '';
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const w = canvas.clientWidth, h = canvas.clientHeight;
-  if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
-    canvas.width = w * dpr; canvas.height = h * dpr;
+/** Everything that is text rather than geometry, for both renderers. */
+function dialTexts(ev, O, onFace, text, isSel, ink) {
+  const { dial, a, b } = ev;
+  const at = p => add(O, p);
+  const facing = dot(a.normal, sub(view.eye, O)) > 0;
+  const centre = view.project(O);
+  const small = !centre || PLATE_R * view.focal / centre.z < 80; // plate too small on screen for every numeral
+  if (state.show.numerals && facing)
+    for (const hl of a.hours) {
+      if (!hl.valid || (small && hl.hour % 6)) continue;
+      const r = dial.type === 3 ? 0.87 : hourLineEnd(dial, hl) - 0.17;
+      text(onFace(hl.du * r, hl.dv * r, 0.03), String(hl.hour), ink, 12.5, hl.hour === 12, false);
+    }
+  if (!state.show.labels) return;
+  if (state.show.compass) {
+    const r = 2.45;
+    // A ground label the plate itself hides from this viewpoint is not drawn.
+    const hidden = p => {
+      const d = sub(p, view.eye), dn = dot(d, a.normal);
+      if (Math.abs(dn) < 1e-6) return false;
+      const t = dot(sub(O, view.eye), a.normal) / dn;
+      if (t <= 0 || t >= 1) return false;
+      const q = sub(add(view.eye, mul(d, t)), O);
+      return insidePlate(dial, dot(q, a.u), dot(q, a.v));
+    };
+    for (const [label, dx, dy, c] of COMPASS)
+      if ((isSel || label === 'N') && !hidden([O[0] + dx * r, O[1] + dy * r, 0.05])) text([O[0] + dx * r, O[1] + dy * r, 0.05], label, c, 13, label === 'N');
+    const mag = roseMagnetic(dial) * Math.PI / 180;
+    // Skip the label where it would sit on top of the N.
+    if (Math.abs(mag) > 0.12 && !small && !hidden([O[0] + r * Math.sin(mag), O[1] + r * Math.cos(mag), 0.05]))
+      text([O[0] + r * Math.sin(mag), O[1] + r * Math.cos(mag), 0.05], 'mag N', '#7fdcf0', 11);
   }
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  view = buildView(w, h);
+  if (facing && isSel) {
+    for (const c of engravedCurves(dial))
+      if (c.at) text(onFace(c.at[0], c.at[1], 0.04), c.label, c.color, 11, true, false);
+    if (dial.type === 3)
+      text(at(add(a.basePt, mul(a.v, -0.22))), 'stand here today', '#7a5a1e', 11, false, false);
+  }
+  if (a.above) {
+    const sun = at(mul(a.sun, SKY_R));
+    text(add(sun, [0, 0, 0.36]), state.compare ? '☀ A' : '☀', '#ffd66e', 12, true);
+    if (eclipsed(a))
+      text(add(sun, [0, 0, -0.34]), `eclipse ${(a.moon.eclipseObsc * 100).toFixed(0)}%`, '#ffd9a0', 12, true);
+  }
+  if (b && b.above) text(add(at(mul(b.sun, SKY_R)), [0, 0, 0.3]), '☀ B', '#9fdcf0', 11);
+  if (state.show.moon && a.moon.alt > 0 && !eclipsed(a))
+    text(add(at(mul(a.moon.vec, SKY_R)), [0, 0, 0.32]), '☾', '#dfe8f2', 13);
+  // The name goes on the viewer's side of the dial, off the plate.
+  const toEye = [view.eye[0] - O[0], view.eye[1] - O[1]], reach = Math.hypot(...toEye) || 1;
+  const south = toEye[1] <= 0 && Math.abs(toEye[0]) < 1.2 * -toEye[1] || reach < 0.5;
+  text(south ? [O[0], O[1] - 2.85, 0.06]
+    : [O[0] + toEye[0] / reach * 2.85, O[1] + toEye[1] / reach * 2.85, 0.06], `${dial.name}  ${fmtLatLon(dial)}`, isSel ? '#ffd9a0' : '#eeeeee', 13, isSel);
+  const problem = shadowProblem(a);
+  if (problem) text(add(O, [0, 0, 1.45]), problem, '#ffb59a', 12, true);
+}
+const COMPASS = [['N', 0, 1, '#ff6b5c'], ['E', 1, 0, '#ffffff'], ['S', 0, -1, '#ffffff'], ['W', -1, 0, '#ffffff']];
+const hourLineEnd = (dial, hl) => dial.type !== 1 ? 1.52
+  : Math.min(1.58 / Math.max(Math.abs(hl.du), 1e-6), 1.18 / Math.max(Math.abs(hl.dv), 1e-6));
 
-  // Sky: tint by the selected dial's Sun altitude.
-  const alt = selEval.a.alt;
-  const eclipseDim = 1 - 0.75 * (selEval.a.moon?.eclipseObsc || 0);
-  const day = Math.max(0, Math.min(1, (alt + 6) / 30)) * eclipseDim;
+function drawText(p3, str, color, size, bold, halo = true) {
+  const p = view.project(p3);
+  if (!p) return;
+  ctx.font = `${bold ? '600 ' : ''}${size}px system-ui, sans-serif`;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  if (halo) {
+    ctx.lineWidth = 3; ctx.lineJoin = 'round'; ctx.strokeStyle = 'rgba(10,16,28,.55)';
+    ctx.strokeText(str, p.x, p.y);
+  }
+  ctx.fillStyle = color; ctx.fillText(str, p.x, p.y);
+}
+
+/** Line work common to both renderers. `line(points, css, width, alpha)`. */
+function dialLines(ev, O, onFace, line, dot3, isSel, color) {
+  const { dial, a, b } = ev;
+  const at = p => add(O, p);
+  const facing = dot(a.normal, sub(view.eye, O)) > 0;
+  if (state.show.compass) {
+    const r = 2.15, z = 0.02, ring = [];
+    for (let k = 0; k <= 72; k++) {
+      const t = k / 72 * 2 * Math.PI;
+      ring.push([O[0] + r * Math.sin(t), O[1] + r * Math.cos(t), z]);
+    }
+    line(ring, '#ffffff', 1.2, 0.4, 1);
+    for (const [label, dx, dy, c] of COMPASS)
+      line([[O[0] + dx * (r - 0.25), O[1] + dy * (r - 0.25), z], [O[0] + dx * r, O[1] + dy * r, z]],
+        c, label === 'N' ? 3 : 1.6, 0.95, 1);
+    const m = roseMagnetic(dial) * Math.PI / 180;
+    line([[O[0] + 1.7 * Math.sin(m), O[1] + 1.7 * Math.cos(m), z],
+          [O[0] + r * Math.sin(m), O[1] + r * Math.cos(m), z]], '#4fc3d9', 2, 0.95, 1);
+  }
+  if (state.show.sunpath)
+    for (const run of sunPath(dial)) line(run.map(at), '#ffc766', 1.6, 0.6, 1);
+
+  if (facing) {
+    if (dial.type === 3) {
+      const ellipse = [], k = Math.sin(dial.lat * Math.PI / 180);
+      for (let i = 0; i <= 72; i++) {
+        const t = i / 72 * 2 * Math.PI;
+        ellipse.push(onFace(1.5 * Math.cos(t), 1.5 * k * Math.sin(t), 0.012));
+      }
+      line(ellipse, '#46341e', 1.5, 0.85);
+      // Date scale: solstice to solstice, 1.5 cos(lat) tan(23.44 deg).
+      const half = 1.5 * Math.cos(dial.lat * Math.PI / 180) * 0.4336;
+      line([onFace(0, -half, 0.012), onFace(0, half, 0.012)], '#7a5a1e', 2.5, 0.9);
+    }
+    for (const hl of a.hours) {
+      if (!hl.valid) continue;
+      if (dial.type === 3) { dot3(onFace(hl.du, hl.dv, 0.02), '#46341e', 6); continue; }
+      const r = hourLineEnd(dial, hl), noon = hl.hour === 12;
+      // Stop short of the numeral and resume beyond it, as an engraver would.
+      const gap = state.show.numerals ? 0.12 : 0;
+      line([onFace(hl.du * 0.16, hl.dv * 0.16, 0.012), onFace(hl.du * (r - 0.17 - gap), hl.dv * (r - 0.17 - gap), 0.012)],
+        noon ? '#8a3b2e' : '#46341e', noon ? 2.4 : 1.4, 0.9);
+    }
+    if (isSel) {
+      for (const c of engravedCurves(dial))
+        for (const run of c.runs) line(run.map(p => onFace(p[0], p[1], 0.02)), c.color, c.width, 0.9);
+      if (state.show.analemma && dial.type !== 3)
+        for (const run of analemma(dial)) line(run.map(p => onFace(p[0], p[1], 0.022)), '#9a6be0', 2, 0.9);
+    }
+    // Shadow axis and tip. The tip is only marked where it is on the plate.
+    const mark = (e, c) => {
+      if (!e.shadowValid) return;
+      const from = dial.type === 3 ? e.basePt : [0, 0, 0];
+      const { end, whole } = clipToPlate(dial, e, from, e.tipShadow);
+      const lift = mul(e.normal, 0.026);
+      line([at(add(from, lift)), at(add(end, lift))], c, 1.4, 0.55);
+      if (whole) dot3(at(add(end, lift)), c, 7);
+    };
+    if (b) mark(b, '#1b8ea8');
+    mark(a, '#14100a');
+  }
+  if (dial.type !== 3) { // the human dial's gnomon is upright by design
+    const misalign = Math.acos(Math.min(1, Math.abs(dot(a.style, a.polarAxis)))) * 180 / Math.PI;
+    if (misalign > 0.6) line([at([0, 0, 0]), at(mul(a.polarAxis, len(a.tip)))], '#ff5a48', 2, 0.9, 5, true);
+    line([at([0, 0, 0]), at(a.tip)], '#ffd98a', 2.4, 1, 5);
+    dot3(at(a.tip), '#ffe9b8', 7);
+  }
+  if (a.above && a.shadowValid)
+    line([at(mul(a.sun, SKY_R)), at(a.tip), at(clipToPlate(dial, a, dial.type === 3 ? a.basePt : [0, 0, 0], a.tipShadow).whole
+      ? a.tipShadow : a.tip)], '#ffd66e', 1.2, 0.5);
+  if (isSel) { const rim = plateRim(dial, onFace, 0.01); line([...rim, rim[0]], color, 2.4, 1); }
+}
+
+/* ---------------- 2D canvas fallback ---------------- */
+function render2D(evals, selEval, w, h) {
+  glCanvas.style.display = 'none';
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  sizeCanvas(canvas, w, h, dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const { day, zenith, horizon } = skyColors(selEval.a);
+  const css = c => `rgb(${c.map(v => Math.round(v * 255)).join(',')})`;
+  const mix = (a, b) => css(mixRgb(a, b, day));
   const sky = ctx.createLinearGradient(0, 0, 0, h);
-  sky.addColorStop(0, mix('#0a1020', '#7fb2d9', day));
-  sky.addColorStop(0.65, mix('#131a2c', '#cfe3ee', day));
-  sky.addColorStop(1, mix('#1a1c22', '#e8d9b8', day));
+  sky.addColorStop(0, css(zenith)); sky.addColorStop(1, css(horizon));
   ctx.fillStyle = sky; ctx.fillRect(0, 0, w, h);
 
+  // Layered painter's algorithm: a single depth sort lets the huge ground
+  // polygon (or a pedestal face) paint over a dial plate.
   const drawables = [];
-  const poly = (pts, fill, stroke = null, alpha = 1, layer = 3) => {
+  const push = (pts, layer, draw) => {
     const p = pts.map(q => view.project(q));
     if (p.some(q => !q)) return;
-    drawables.push({ layer, z: avg(p.map(q => q.z)), draw() {
-      ctx.globalAlpha = alpha; ctx.beginPath();
-      p.forEach((q, i) => i ? ctx.lineTo(q.x, q.y) : ctx.moveTo(q.x, q.y));
-      ctx.closePath();
-      if (fill) { ctx.fillStyle = fill; ctx.fill(); }
-      if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = 1; ctx.stroke(); }
-      ctx.globalAlpha = 1;
-    }});
+    drawables.push({ layer, z: p.reduce((s, q) => s + q.z, 0) / p.length, draw: () => {
+      ctx.beginPath();
+      draw(p);
+      ctx.globalAlpha = 1; ctx.setLineDash([]);
+    } });
   };
-  const line = (pts, stroke, width = 1, alpha = 1, dash = null, layer = 4) => {
-    const p = pts.map(q => view.project(q));
-    if (p.some(q => !q)) return;
-    drawables.push({ layer, z: avg(p.map(q => q.z)) - 0.01, draw() {
-      ctx.globalAlpha = alpha; ctx.beginPath();
-      ctx.setLineDash(dash || []);
-      p.forEach((q, i) => i ? ctx.lineTo(q.x, q.y) : ctx.moveTo(q.x, q.y));
-      ctx.strokeStyle = stroke; ctx.lineWidth = width; ctx.stroke();
-      ctx.setLineDash([]); ctx.globalAlpha = 1;
-    }});
-  };
-  const text = (p3, str, color = '#fff', size = 12, bold = false, layer = 7) => {
-    const p = view.project(p3);
-    if (!p) return;
-    drawables.push({ layer, z: p.z - 0.05, draw() {
-      ctx.font = `${bold ? '600 ' : ''}${size}px system-ui, sans-serif`;
-      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-      ctx.fillStyle = 'rgba(0,0,0,.45)';
-      ctx.fillText(str, p.x + 1, p.y + 1);
-      ctx.fillStyle = color; ctx.fillText(str, p.x, p.y);
-    }});
-  };
-  const disc = (p3, r, fill, alpha = 1, layer = 6) => {
-    const p = view.project(p3);
-    if (!p) return;
-    drawables.push({ layer, z: p.z - 0.02, draw() {
-      ctx.globalAlpha = alpha; ctx.beginPath();
-      ctx.arc(p.x, p.y, r, 0, 2 * Math.PI); ctx.fillStyle = fill; ctx.fill();
-      ctx.globalAlpha = 1;
-    }});
-  };
+  const trace = p => p.forEach((q, i) => i ? ctx.lineTo(q.x, q.y) : ctx.moveTo(q.x, q.y));
+  const poly = (pts, fill, layer = 3, alpha = 1) => push(pts, layer, p => {
+    ctx.globalAlpha = alpha; trace(p); ctx.closePath(); ctx.fillStyle = fill; ctx.fill();
+  });
+  const line = (pts, stroke, width, alpha, layer = 4, dashed = false) => push(pts, layer, p => {
+    ctx.globalAlpha = alpha; if (dashed) ctx.setLineDash([5, 4]);
+    trace(p); ctx.strokeStyle = stroke; ctx.lineWidth = width; ctx.stroke();
+  });
+  const disc = (p3, fill, r, layer = 6) => push([p3], layer, ([p]) => {
+    ctx.arc(p.x, p.y, r, 0, 2 * Math.PI); ctx.fillStyle = fill; ctx.fill();
+  });
 
-  // Ground
   const spread = Math.max(7, state.dials.length * 2.6);
-  poly([[-spread, -5, 0], [spread, -5, 0], [spread, 6, 0], [-spread, 6, 0]],
-    mix('#23261f', '#8a9a6b', day), null, 1, 0);
-  for (let gx = -Math.floor(spread); gx <= spread; gx += 2)
-    line([[gx, -5, 0.01], [gx, 6, 0.01]], 'rgba(255,255,255,.10)', 1, 1, null, 0);
-  for (let gy = -4; gy <= 6; gy += 2)
-    line([[-spread, gy, 0.01], [spread, gy, 0.01]], 'rgba(255,255,255,.10)', 1, 1, null, 0);
-
-  evals.forEach((ev, i) => drawDial(ev, i, { poly, line, text, disc }, day));
-  // Layered painter's algorithm: a single depth sort lets the huge
-  // ground polygon (or a pedestal face) paint over a dial plate.
-  drawables.sort((a, b) => a.layer - b.layer || b.z - a.z).forEach(d => d.draw());
-}
-const avg = xs => xs.reduce((a, b) => a + b, 0) / xs.length;
-function mix(c1, c2, t) {
-  const p = c => [1, 3, 5].map(i => parseInt(c.substr(i, 2), 16));
-  const a = p(c1), b = p(c2);
-  return `rgb(${a.map((v, i) => Math.round(v + (b[i] - v) * t)).join(',')})`;
-}
-
-function dialOrigin(dial, index) {
-  const x = (index - (state.dials.length - 1) / 2) * 4.7;
-  const z = dial.type === 1 ? 1.55 : dial.type === 2 ? 0.95 : dial.type === 4 ? 0.85 : 0.58;
-  return [x, 0, z];
-}
-
-function drawDial(ev, index, R, day) {
-  const { dial, a, b } = ev;
-  const O = dialOrigin(dial, index);
-  const color = PALETTE[index % PALETTE.length];
-  const isSel = dial.id === state.selectedId;
-  const at = (p) => add(O, p);                       // dial-local ENU -> world
-  const onFace = (du, dv, lift = 0) =>               // dial coordinates -> world
-    add(O, add(add(mul(a.u, du), mul(a.v, dv)), mul(a.normal, lift)));
-
-  // Compass rose on the ground
-  if (state.show.compass) {
-    const C = [O[0], O[1], 0.02], r = 2.15;
-    const ring = [];
-    for (let k = 0; k <= 48; k++) {
-      const t = k / 48 * 2 * Math.PI;
-      ring.push([C[0] + r * Math.sin(t), C[1] + r * Math.cos(t), 0.02]);
+  poly([[-spread, -5, 0], [spread, -5, 0], [spread, 6, 0], [-spread, 6, 0]], mix('#23261f', '#8a9a6b'), 0);
+  const texts = [];
+  evals.forEach((ev, index) => {
+    const { dial, a, b } = ev;
+    const { O, post } = dialLayout(dial, index, a.normal);
+    const onFace = faceMapper(O, a);
+    const isSel = dial.id === selected().id;
+    const facing = dot(a.normal, sub(view.eye, O)) > 0;
+    const at = p => add(O, p);
+    if (post) {
+      const { c, hw, top } = post;
+      const corner = [[-hw, -hw], [hw, -hw], [hw, hw], [-hw, hw]].map(([x, y]) => [c[0] + x, c[1] + y]);
+      corner.forEach((p, k) => {
+        const q = corner[(k + 1) % 4];
+        poly([[...p, 0], [...q, 0], [...q, top], [...p, top]], mix('#2c2c30', k % 2 ? '#8d8578' : '#7d7569'), 2);
+      });
+    } else {
+      poly([[-1.95, -1.55], [1.95, -1.55], [1.95, 1.55], [-1.95, 1.55]].map(([du, dv]) => onFace(du, dv, -0.16)),
+        mix('#3a2f2c', '#9a7a68'), 2);
     }
-    R.line(ring, 'rgba(255,255,255,.35)', 1, 1, null, 1);
-    const dirs = [['N', 0, 1, '#e85d4f'], ['E', 1, 0, '#fff'], ['S', 0, -1, '#fff'], ['W', -1, 0, '#fff']];
-    for (const [label, dx, dy, c] of dirs) {
-      R.line([[C[0] + dx * (r - 0.25), C[1] + dy * (r - 0.25), 0.02],
-              [C[0] + dx * r, C[1] + dy * r, 0.02]], c, label === 'N' ? 2.5 : 1.2, 1, null, 1);
-      if (state.show.labels)
-        R.text([C[0] + dx * (r + 0.32), C[1] + dy * (r + 0.32), 0.05], label, c, 13, label === 'N');
-    }
-    if (Math.abs(effMagnetic(dial)) > 0.05) {
-      const t = effMagnetic(dial) * Math.PI / 180; // magnetic north, east of true north
-      R.line([C, [C[0] + r * Math.sin(t), C[1] + r * Math.cos(t), 0.03]], '#4fc3d9', 1.6, 0.9, [5, 4], 1);
-      if (state.show.labels)
-        R.text([C[0] + (r + 0.35) * Math.sin(t), C[1] + (r + 0.35) * Math.cos(t), 0.05], 'mag N', '#4fc3d9', 11);
-    }
-  }
-
-  // Pedestal / wall
-  if (dial.type === 1) {
-    const wall = [[-1.95, -1.55], [1.95, -1.55], [1.95, 1.55], [-1.95, 1.55]]
-      .map(([du, dv]) => onFace(du, dv, -0.16));
-    R.poly(wall, mix('#3a2f2c', '#9a7a68', day), 'rgba(0,0,0,.35)', 1, 2);
-  } else {
-    const hw = 0.62, top = O[2] - 0.07;
-    const corners = [[-hw, -hw], [hw, -hw], [hw, hw], [-hw, hw]];
-    for (let k = 0; k < 4; k++) {
-      const [x1, y1] = corners[k], [x2, y2] = corners[(k + 1) % 4];
-      R.poly([[O[0] + x1, y1, 0], [O[0] + x2, y2, 0], [O[0] + x2, y2, top], [O[0] + x1, y1, top]],
-        mix('#2c2c30', '#8d8578', day), 'rgba(0,0,0,.3)', 1, 2);
-    }
-  }
-
-  // Dial plate
-  const facing = dot(a.normal, sub(view.eye, O)) > 0;
-  const plateFill = facing ? mix('#4a4238', '#e6d7b8', day) : mix('#33302c', '#a99c84', day);
-  let platePts;
-  if (dial.type === 1) {
-    platePts = [[-1.65, -1.25], [1.65, -1.25], [1.65, 1.25], [-1.65, 1.25]].map(([du, dv]) => onFace(du, dv));
-  } else {
-    platePts = [];
-    for (let k = 0; k < 56; k++) {
-      const t = k / 56 * 2 * Math.PI;
-      platePts.push(onFace(1.65 * Math.cos(t), 1.65 * Math.sin(t)));
-    }
-  }
-  R.poly(platePts, plateFill, isSel ? color : 'rgba(60,45,25,.8)');
-  if (isSel) R.line([...platePts, platePts[0]], color, 2, 0.85);
-
-  // Analemmatic ellipse + date scale
-  if (dial.type === 3) {
-    const ellipse = [];
-    for (let k = 0; k <= 64; k++) {
-      const t = k / 64 * 2 * Math.PI;
-      ellipse.push(onFace(1.5 * Math.cos(t),
-        1.5 * Math.sin(dial.lat * Math.PI / 180) * Math.sin(t), 0.012));
-    }
-    R.line(ellipse, 'rgba(70,52,30,.8)', 1.4);
-    R.line([onFace(0, -1.1, 0.012), onFace(0, 1.1, 0.012)], '#7a5a1e', 1.2);
-  }
-  // Hour lines + numerals (painted; from the Rust frame)
-  for (const hl of a.hours) {
+    poly(plateRim(dial, onFace), facing ? mix('#6d6353', '#e6d7b8') : mix('#33302c', '#a99c84'));
+    const shade = (e, sun, fill, alpha) => {
+      if (!facing || dial.type === 3) return;
+      const cast = p => sub(p, mul(sun, dot(p, e.normal) / dot(sun, e.normal)));
+      const lift = mul(e.normal, 0.02);
+      const pts = [[0, 0, 0], e.basePt, cast(e.tip)].map(p => at(add(clipToPlate(dial, e, [0, 0, 0], p).end, lift)));
+      poly(pts, fill, 3.5, alpha);
+    };
+    if (b && b.shadowValid) shade(b, b.sun, '#3aa9c2', 0.5);
+    if (a.shadowValid) shade(a, a.sun, '#14100a', 0.6);
+    else if (state.show.moon && moonlit(a)) shade(a, a.moon.vec, '#0a1020', 0.5);
+    dialLines(ev, O, onFace, line, (p, c, size) => disc(p, c, size / 2, 5.5), isSel, PALETTE[index % PALETTE.length]);
     if (dial.type === 3) {
-      // du/dv are the hour point itself
-      R.disc(onFace(hl.du, hl.dv, 0.02), 3.2, '#46341e');
-      if (state.show.numerals && facing)
-        R.text(onFace(hl.du * 1.14, hl.dv * 1.14, 0.03), String(hl.hour), '#4a3820', 11, hl.hour === 12);
-      continue;
+      line([at(a.basePt), at(a.tip)], mix('#6b5322', '#b5853a'), 7, 1, 5);
+      disc(at(a.tip), mix('#6b5322', '#d9a84e'), 7);
+    } else {
+      poly([at([0, 0, 0]), at(a.basePt), at(a.tip)], mix('#6b5322', '#c9963f'), facing ? 4.8 : 2.5);
     }
-    if (!hl.valid) continue;
-    let rEnd = 1.52;
-    if (dial.type === 1)
-      rEnd = Math.min(1.58 / Math.max(Math.abs(hl.du), 1e-6), 1.18 / Math.max(Math.abs(hl.dv), 1e-6));
-    const noon = hl.hour === 12;
-    R.line([onFace(hl.du * 0.16, hl.dv * 0.16, 0.012), onFace(hl.du * rEnd, hl.dv * rEnd, 0.012)],
-      noon ? '#8a3b2e' : 'rgba(70,52,30,.75)', noon ? 2 : 1.1);
-    if (state.show.numerals && facing)
-      R.text(onFace(hl.du * (rEnd - 0.17), hl.dv * (rEnd - 0.17), 0.03),
-        String(hl.hour), '#4a3820', 11, noon);
-  }
-
-  // Sun-path arc for date A
-  if (state.show.sunpath) {
-    const pts = [];
-    for (let m = 0; m <= 1440; m += 20) {
-      const e = evaluate(dial, state.dateA, m);
-      if (e.alt > -1) pts.push(at(mul(e.sun, 3.2)));
-      else if (pts.length > 1) { R.line(pts.splice(0), 'rgba(232,163,61,.45)', 1.4, 1, null, 1); }
-      else pts.length = 0;
-    }
-    if (pts.length > 1) R.line(pts, 'rgba(232,163,61,.45)', 1.4, 1, null, 1);
-  }
-
-  // Analemma: nodus shadow at this clock time, every day of date A's year
-  if (state.show.analemma && isSel) {
-    const year = Number(state.dateA.slice(0, 4));
-    const pts = [];
-    for (let dayOfYear = 0; dayOfYear < 365; dayOfYear += 3) {
-      const d = new Date(Date.UTC(year, 0, 1 + dayOfYear));
-      const ds = d.toISOString().slice(0, 10);
-      const e = evaluate(dial, ds, state.clockMin);
-      if (e.shadowValid && e.shadowLen < 2.4) pts.push(at(add(e.tipShadow, mul(e.normal, 0.02))));
-    }
-    if (pts.length > 2) {
-      R.line([...pts, pts[0]], 'rgba(180,140,232,.85)', 1.6);
-      pts.forEach((p, i) => { if (i % 10 === 0) R.disc(p, 2.2, 'rgba(180,140,232,.9)'); });
-      if (state.show.labels) R.text(pts[0], 'analemma', '#cdb0f2', 11);
-    }
-  }
-
-  // Clock-time figure-8 curves (selected dial)
-  if (state.show.clockcurves && isSel) {
-    for (const curve of clockCurves(dial)) {
-      const pts = curve.pts.filter(([du, dv]) => Math.abs(du) < 1.7 && Math.abs(dv) < 1.7)
-        .map(([du, dv]) => onFace(du, dv, 0.02));
-      if (pts.length > 4) R.line(pts, 'rgba(20,143,119,.85)', 1.4);
-      const labelPt = curve.pts.reduce((best, p) =>
-        Math.abs(p[2] - 80) < Math.abs(best[2] - 80) ? p : best, curve.pts[0] || [9, 9, 0]);
-      if (Math.abs(labelPt[0]) < 1.6 && Math.abs(labelPt[1]) < 1.6)
-        R.text(onFace(labelPt[0], labelPt[1], 0.04), String(curve.hour), '#148f77', 11, true);
-    }
-  }
-
-  if (state.show.exotic && isSel) {
-    for (const curve of exoticCurves(dial)) {
-      const pts = curve.pts.filter(([du, dv]) => Math.abs(du) < 1.7 && Math.abs(dv) < 1.7)
-        .map(([du, dv]) => onFace(du, dv, 0.018));
-      if (pts.length > 4) R.line(pts, curve.color, 1.1, 0.75);
-      const lp = curve.pts.reduce((best, p) =>
-        Math.abs(p[2]) < Math.abs(best[2]) ? p : best, curve.pts[0] || [9, 9, 0]);
-      if (Math.abs(lp[0]) < 1.6 && Math.abs(lp[1]) < 1.6)
-        R.text(onFace(lp[0], lp[1], 0.035), curve.label, curve.color, 9, true);
-    }
-  }
-
-  // Shadows: B ghost first (under), then A
-  const drawShadow = (e, fill, edge, alpha) => {
-    if (!e.shadowValid) return;
-    if (dial.type === 3) {
-      const lift = mul(e.normal, 0.025);
-      R.line([at(add(e.basePt, lift)), at(add(e.tipShadow, lift))], edge, 3, alpha);
-      R.disc(at(add(e.tipShadow, lift)), 3.5, edge, alpha);
-      return;
-    }
-    const cap = p => len(p) > 3.1 ? mul(p, 3.1 / len(p)) : p;
-    const lift = mul(e.normal, 0.025);
-    R.poly([at(lift), at(add(cap(e.baseShadow), lift)), at(add(cap(e.tipShadow), lift))],
-      fill, edge, alpha, 4.5);
-    R.line([at(lift), at(add(cap(e.tipShadow), lift))], edge, 2, Math.min(1, alpha + 0.25), null, 4.6);
-    R.disc(at(add(cap(e.tipShadow), lift)), 3.5, edge, Math.min(1, alpha + 0.3));
-  };
-  if (b) drawShadow(b, 'rgba(79,195,217,.45)', '#4fc3d9', 0.75);
-  drawShadow(a, 'rgba(15,15,25,.55)', 'rgba(20,16,10,.9)', 0.9);
-
-  // Gnomon triangle + style edge + nodus (a person on the analemmatic dial)
-  if (dial.type === 3) {
-    R.line([at(a.basePt), at(a.tip)], '#7a5a1e', 4, 1, null, 5);
-    R.disc(at(add(a.tip, [0, 0, 0.09])), 5, '#d9a84e');
-    if (state.show.labels) R.text(at(add(a.basePt, [0, -0.35, 0.02])), 'stand here (date scale)', '#7a5a1e', 10);
-  } else
-  R.poly([at([0, 0, 0]), at(a.basePt), at(a.tip)], mix('#6b5322', '#d9a84e', day), '#7a5a1e', 0.96, facing ? 5 : 2.5);
-  R.line([at([0, 0, 0]), at(a.tip)], '#f2c66d', 2.6, 1, null, facing ? 5.1 : 2.5);
-  R.disc(at(a.tip), 3.5, '#ffe1a0');
-  // True polar axis for comparison when the style is misaligned
-  const misalign = Math.acos(Math.min(1, Math.abs(dot(norm(a.style), norm(a.polarAxis))))) * 180 / Math.PI;
-  if (misalign > 0.6)
-    R.line([at([0, 0, 0]), at(mul(a.polarAxis, len(a.tip) || 1))], 'rgba(232,93,79,.8)', 1.4, 0.9, [4, 4]);
-
-  // Sun marker + ray to the nodus
-  if (a.above) {
-    const sunPos = at(mul(a.sun, 3.2));
-    R.disc(sunPos, 11, 'rgba(255,214,110,.35)');
-    R.disc(sunPos, 6.5, '#ffd66e');
-    if (a.shadowValid)
-      R.line([sunPos, at(a.tip), at(a.tipShadow)], 'rgba(255,214,110,.4)', 1, 0.8, [3, 5]);
-    if (state.show.labels) R.text(add(sunPos, [0, 0, 0.34]), '☀ A', '#ffd66e', 12, true);
-  }
-  if (b && b.above) {
-    const sunPos = at(mul(b.sun, 3.2));
-    R.disc(sunPos, 5, 'rgba(140,220,240,.75)');
-    if (state.show.labels) R.text(add(sunPos, [0, 0, 0.3]), '☀ B', '#9fdcf0', 11);
-  }
-  // Eclipse crescent: dark Moon disc crossing the Sun
-  if (a.moon && a.moon.eclipseObsc > 0.02 && a.above) {
-    const sunPos = at(mul(a.sun, 3.2));
-    const moonPos = at(mul(a.moon.vec, 3.2));
-    R.disc(moonPos, 6.2, '#10141c');
-    if (state.show.labels)
-      R.text(add(sunPos, [0, 0, 0.55]),
-        `eclipse ${(a.moon.eclipseObsc * 100).toFixed(0)}%`, '#ffd9a0', 12, true);
-  }
-  // Moon + moonlight shadow
-  if (state.show.moon && a.moon && a.moon.alt > 0 && a.moon.eclipseObsc <= 0.02) {
-    const moonPos = at(mul(a.moon.vec, 3.2));
-    R.disc(moonPos, 6, '#dfe8f2');
-    R.disc(add(moonPos, [0.05, 0, 0.02]), 5.2, 'rgba(16,24,40,.55)');
-    if (state.show.labels) R.text(add(moonPos, [0, 0, 0.32]), '☾', '#dfe8f2', 13);
-    const denom = dot(a.moon.vec, a.normal);
-    if (a.moon.illum > 0.25 && denom > 0.05) {
-      const t = dot(a.tip, a.normal) / denom;
-      const moonShadow = sub(a.tip, mul(a.moon.vec, t));
-      if (len(moonShadow) < 2.2) {
-        R.line([at(a.basePt), at(moonShadow)], 'rgba(190,210,240,.8)', 2.5, 0.8);
-        R.disc(at(moonShadow), 3, '#cfe0f4');
+    if (a.above) {
+      const sun = at(mul(a.sun, SKY_R));
+      disc(sun, '#ffd66e', 8);
+      const p = view.project(sun);
+      if (p && eclipsed(a)) {
+        const m = moonOverSun(a, 8 * p.z / view.focal);
+        disc(add(sun, m.offset), css(zenith), m.radius * view.focal / p.z, 6.1);
       }
     }
-  }
-
-  if (state.show.labels) {
-    R.text([O[0], O[1] - 2.75, 0.06],
-      `${dial.name}  ${fmtLatLon(dial)}`, isSel ? '#ffd9a0' : '#eee', 13, isSel);
-    if (!a.shadowValid)
-      R.text(add(O, [0, 0, 2.05]),
-        a.polar === -1 ? 'polar night' : !a.above ? 'night — no shadow' : 'Sun behind the face',
-        '#ffb59a', 12, true);
-  }
+    if (b && b.above) disc(at(mul(b.sun, SKY_R)), '#8cdcf0', 5.5);
+    if (state.show.moon && a.moon.alt > 0 && !eclipsed(a)) disc(at(mul(a.moon.vec, SKY_R)), '#dfe8f2', 6);
+    dialTexts(ev, O, onFace, (...args) => texts.push(args), isSel, day > 0.25 ? '#4a3820' : '#f0e4ca');
+  });
+  drawables.sort((p, q) => p.layer - q.layer || q.z - p.z).forEach(d => d.draw());
+  texts.forEach(t => drawText(...t));
 }
+/** Dial coordinates (u, v, height above the face) -> world. */
+const faceMapper = (O, e) => (du, dv, lift = 0) =>
+  add(O, add(add(mul(e.u, du), mul(e.v, dv)), mul(e.normal, lift)));
+
 function fmtLatLon(d) {
   const la = `${Math.abs(d.lat).toFixed(1)}°${d.lat >= 0 ? 'N' : 'S'}`;
   const lo = `${Math.abs(d.lon).toFixed(1)}°${d.lon >= 0 ? 'E' : 'W'}`;
@@ -614,14 +725,14 @@ function fmtLatLon(d) {
 
 
 /* ---------------- WebGL renderer with penumbra ----------------
- * Real 3D: lambert-shaded meshes, depth buffer, and — the point — the dial
- * plate's fragment shader casts the gnomon's shadow by sampling 13 points
- * across the Sun's disc (angular radius 0.266 deg x the penumbra slider).
- * Each sample is a ray/triangle test against the gnomon; the average is the
- * visibility, so shadow edges soften exactly as a finite Sun makes them.
- * Date B gets the same treatment as a cyan ghost. Labels/numerals are drawn
- * on the transparent 2D overlay canvas. Falls back to render2D if WebGL is
- * unavailable. */
+ * Lambert-shaded meshes with a depth buffer. The plate's fragment shader
+ * casts the gnomon's shadow by sending 32 rays at points spread over the
+ * Sun's disc (radius 0.266 deg x the penumbra slider); the unblocked share
+ * is the light that arrives, so edges soften as a finite Sun makes them. In
+ * an eclipse the rays whose origin the Moon covers are dropped: the light
+ * source really is a crescent, and in totality there is no shadow at all.
+ * By night the same shader runs with the Moon as the lamp. Date B is a cyan
+ * ghost. Labels go on the 2D overlay canvas. */
 let gl = null, glPrograms = null, glFailed = false;
 
 function glReady() {
@@ -631,9 +742,13 @@ function glReady() {
     gl = glCanvas.getContext('webgl', { antialias: true, preserveDrawingBuffer: true }) ||
          glCanvas.getContext('experimental-webgl');
     if (!gl) throw new Error('no WebGL');
-    glPrograms = { mesh: makeProgram(MESH_VS, MESH_FS), line: makeProgram(LINE_VS, LINE_FS) };
+    glPrograms = {
+      sky: makeProgram(SKY_VS, SKY_FS), mesh: makeProgram(MESH_VS, MESH_FS),
+      line: makeProgram(LINE_VS, LINE_FS), point: makeProgram(POINT_VS, POINT_FS),
+    };
     return true;
   } catch (err) {
+    console.warn('WebGL unavailable, using the 2D renderer:', err);
     glFailed = true; gl = null;
     const t = $('show-webgl');
     if (t) { t.checked = false; t.disabled = true; }
@@ -647,6 +762,7 @@ function makeShader(type, src) {
     throw new Error(gl.getShaderInfoLog(sh));
   return sh;
 }
+/** Link a program; its attributes and uniforms are read out of the source. */
 function makeProgram(vs, fs) {
   const prog = gl.createProgram();
   gl.attachShader(prog, makeShader(gl.VERTEX_SHADER, vs));
@@ -654,562 +770,458 @@ function makeProgram(vs, fs) {
   gl.linkProgram(prog);
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS))
     throw new Error(gl.getProgramInfoLog(prog));
-  const locs = {};
-  for (const name of ['aPos', 'aNormal', 'aColor', 'aPlate', 'aEmissive', 'aSize'])
-    locs[name] = gl.getAttribLocation(prog, name);
-  const unis = {};
-  for (const name of ['uMVP', 'uSunDir', 'uAmbient', 'uIsPlate', 'uGnomon0', 'uGnomon1',
-                      'uGnomon2', 'uPlateNormal', 'uSunA', 'uSunB', 'uShadowA', 'uShadowB',
-                      'uPenumbra', 'uEclipse'])
-    unis[name] = gl.getUniformLocation(prog, name);
+  const names = kind => [...(vs + fs).matchAll(new RegExp(`${kind} \\w+ (\\w+)`, 'g'))].map(m => m[1]);
+  const locs = {}, unis = {};
+  for (const name of names('attribute')) locs[name] = gl.getAttribLocation(prog, name);
+  for (const name of names('uniform')) unis[name] = gl.getUniformLocation(prog, name);
   return { prog, locs, unis };
 }
 
-const MESH_VS = `
-attribute vec3 aPos; attribute vec3 aNormal; attribute vec3 aColor;
-attribute float aPlate; attribute float aEmissive;
-uniform mat4 uMVP;
-varying vec3 vWorld; varying vec3 vNormal; varying vec3 vColor;
-varying float vPlate; varying float vEmissive;
+const SKY_VS = `
+attribute vec2 aPos;
+varying vec2 vPos;
+void main() { vPos = aPos; gl_Position = vec4(aPos, 0.0, 1.0); }`;
+const SKY_FS = `
+precision mediump float;
+varying vec2 vPos;
+uniform vec3 uFwd; uniform vec3 uRight; uniform vec3 uUp;
+uniform vec2 uHalf; // half-extent of the image plane at unit distance
+uniform vec3 uZenith; uniform vec3 uHorizon;
 void main() {
-  vWorld = aPos; vNormal = aNormal; vColor = aColor;
-  vPlate = aPlate; vEmissive = aEmissive;
+  vec3 d = normalize(uFwd + uRight * vPos.x * uHalf.x + uUp * vPos.y * uHalf.y);
+  gl_FragColor = vec4(mix(uHorizon, uZenith, smoothstep(0.0, 0.55, d.z)), 1.0);
+}`;
+const MESH_VS = `
+attribute vec3 aPos; attribute vec3 aNormal; attribute vec3 aColor; attribute float aEmissive;
+uniform mat4 uMVP;
+varying vec3 vWorld; varying vec3 vNormal; varying vec3 vColor; varying float vEmissive;
+void main() {
+  vWorld = aPos; vNormal = aNormal; vColor = aColor; vEmissive = aEmissive;
   gl_Position = uMVP * vec4(aPos, 1.0);
 }`;
 const MESH_FS = `
 precision highp float;
-varying vec3 vWorld; varying vec3 vNormal; varying vec3 vColor;
-varying float vPlate; varying float vEmissive;
-uniform vec3 uSunDir; uniform float uAmbient;
+varying vec3 vWorld; varying vec3 vNormal; varying vec3 vColor; varying float vEmissive;
+uniform vec3 uLightDir; uniform float uAmbient; uniform float uDirect; uniform float uExposure;
 uniform float uIsPlate;
-uniform vec3 uGnomon0; uniform vec3 uGnomon1; uniform vec3 uGnomon2;
+uniform vec3 uCentre; uniform vec3 uFoot; uniform vec3 uTip; // gnomon triangle
+uniform float uRod;    // radius of the style edge / rod / body
+uniform float uHead;   // radius of the head on the human dial, else 0
+uniform float uFlat;   // 1 when the gnomon has a triangular web
 uniform vec3 uPlateNormal;
-uniform vec3 uSunA; uniform vec3 uSunB;
-uniform float uShadowA; uniform float uShadowB;
+uniform vec3 uSunA; uniform vec3 uSunB; uniform float uShadowA; uniform float uShadowB;
+uniform vec4 uMoonA; uniform vec4 uMoonB; // eclipsing Moon: direction, radius (0 = none)
 uniform float uPenumbra;
-uniform float uEclipse; // obscuration 0..1: shadow contrast fades
 
-// One ray/triangle test (Moller-Trumbore). Ray toward the Sun from a point
-// on the plate; a hit means the gnomon blocks that part of the Sun's disc.
-bool hitsGnomon(vec3 origin, vec3 dir) {
-  vec3 e1 = uGnomon1 - uGnomon0;
-  vec3 e2 = uGnomon2 - uGnomon0;
+// Does the gnomon block the ray from a point on the plate?
+bool blocked(vec3 o, vec3 dir) {
+  // The style edge as a capsule: closest approach of ray and segment. Gives
+  // the gnomon a thickness, so it still casts a line when edge-on to the Sun.
+  vec3 seg = uTip - uFoot * (1.0 - uFlat) - uCentre * uFlat;
+  vec3 start = uTip - seg;
+  vec3 r = o - start;
+  float e = dot(seg, seg), f = dot(seg, r), c = dot(dir, r), b = dot(dir, seg);
+  float s = max((b * f - c * e) / max(e - b * b, 1e-7), 0.0);
+  float t = clamp((b * s + f) / e, 0.0, 1.0);
+  s = max(b * t - c, 0.0);
+  if (s > 0.0 && distance(o + dir * s, start + seg * t) < uRod) return true;
+  if (uHead > 0.0) {
+    vec3 h = uTip - uPlateNormal * uHead - o;
+    if (dot(h, dir) > 0.0 && length(cross(h, dir)) < uHead) return true;
+  }
+  if (uFlat < 0.5) return false;
+  // Moller-Trumbore against the triangular web.
+  vec3 e1 = uFoot - uCentre, e2 = uTip - uCentre;
   vec3 p = cross(dir, e2);
   float det = dot(e1, p);
-  if (abs(det) < 1e-9) return false;
-  float inv = 1.0 / det;
-  vec3 t = origin - uGnomon0;
-  float u = dot(t, p) * inv;
-  if (u < -0.001 || u > 1.001) return false;
-  vec3 q = cross(t, e1);
-  float v = dot(dir, q) * inv;
-  if (v < -0.001 || u + v > 1.001) return false;
-  float dist = dot(e2, q) * inv;
-  return dist > 0.001;
+  if (abs(det) < 1e-7) return false;
+  vec3 tv = o - uCentre;
+  float u = dot(tv, p) / det;
+  vec3 q = cross(tv, e1);
+  float v = dot(dir, q) / det;
+  return u >= 0.0 && v >= 0.0 && u + v <= 1.0 && dot(e2, q) / det > 0.0;
 }
-vec2 discOffset(int i) {
-  // 13 samples over the solar disc: centre, inner ring, outer ring.
-  if (i == 0) return vec2(0.0, 0.0);
-  if (i == 1) return vec2(0.55, 0.0);
-  if (i == 2) return vec2(0.275, 0.476);
-  if (i == 3) return vec2(-0.275, 0.476);
-  if (i == 4) return vec2(-0.55, 0.0);
-  if (i == 5) return vec2(-0.275, -0.476);
-  if (i == 6) return vec2(0.275, -0.476);
-  if (i == 7) return vec2(1.0, 0.0);
-  if (i == 8) return vec2(0.5, 0.866);
-  if (i == 9) return vec2(-0.5, 0.866);
-  if (i == 10) return vec2(-1.0, 0.0);
-  if (i == 11) return vec2(-0.5, -0.866);
-  return vec2(0.5, -0.866);
-}
-float visibility(vec3 sunDir) {
-  vec3 origin = vWorld + uPlateNormal * 0.002;
-  vec3 helper = abs(sunDir.z) < 0.9 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
-  vec3 t1 = normalize(cross(sunDir, helper));
-  vec3 t2 = cross(sunDir, t1);
-  float angRad = 0.00465 * uPenumbra; // Sun angular radius, radians
-  float blocked = 0.0;
-  for (int i = 0; i < 13; i++) {
-    vec2 o = discOffset(i);
-    vec3 dir = normalize(sunDir + (t1 * o.x + t2 * o.y) * angRad);
-    if (hitsGnomon(origin, dir)) blocked += 1.0;
+// Unblocked share of the lamp's disc, as seen from this point of the plate.
+float visibility(vec3 sun, vec4 moon) {
+  vec3 o = vWorld + uPlateNormal * 0.002;
+  vec3 helper = abs(sun.z) < 0.9 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+  vec3 t1 = normalize(cross(sun, helper));
+  vec3 t2 = cross(sun, t1);
+  float seen = 0.0, total = 0.0;
+  for (int i = 0; i < 32; i++) { // golden-angle spiral: equal-area samples
+    float fi = float(i);
+    float rad = sqrt((fi + 0.5) / 32.0), ang = fi * 2.399963;
+    vec3 off = (t1 * cos(ang) + t2 * sin(ang)) * rad * 0.00465;
+    if (moon.w > 0.0 && distance(sun + off, moon.xyz) < moon.w) continue;
+    total += 1.0;
+    if (!blocked(o, normalize(sun + off * uPenumbra))) seen += 1.0;
   }
-  return 1.0 - blocked / 13.0;
+  return total > 0.0 ? seen / total : 1.0;
 }
 void main() {
   vec3 n = normalize(vNormal);
   if (!gl_FrontFacing) n = -n;
-  float diffuse = max(dot(n, normalize(uSunDir)), 0.0);
-  vec3 col = vColor * (uAmbient + (1.0 - uAmbient) * diffuse);
-  col = mix(col, vColor, vEmissive);
-  if (uIsPlate > 0.5 && vPlate > 0.5) {
-    if (uShadowB > 0.5) {
-      float visB = visibility(uSunB);
-      col = mix(col, vec3(0.25, 0.65, 0.75), (1.0 - visB) * 0.5);
-    }
-    if (uShadowA > 0.5) {
-      float visA = visibility(uSunA);
-      col *= mix(mix(0.32, 0.92, uEclipse), 1.0, visA);
-    }
-  }
-  gl_FragColor = vec4(col, 1.0);
+  float diffuse = max(dot(n, uLightDir), 0.0);
+  float direct = uDirect * (uIsPlate > 0.5 ? step(0.001, diffuse) * (0.4 + 0.6 * diffuse) : diffuse);
+  bool face = uIsPlate > 0.5 && gl_FrontFacing;
+  if (face && uShadowA > 0.5) direct *= visibility(uSunA, uMoonA);
+  vec3 col = vColor * (uAmbient + (1.0 - uAmbient) * direct);
+  if (face && uShadowB > 0.5)
+    col = mix(col, vec3(0.16, 0.60, 0.72), (1.0 - visibility(uSunB, uMoonB)) * 0.62);
+  gl_FragColor = vec4(mix(col * uExposure, vColor, vEmissive), 1.0);
 }`;
+// Lines as screen-space quads: WebGL's own gl.LINES are 1px on most systems.
 const LINE_VS = `
+attribute vec3 aPos; attribute vec3 aOther; attribute vec4 aColor; attribute float aSide;
+uniform mat4 uMVP; uniform vec2 uViewport;
+varying vec4 vColor;
+void main() {
+  vec4 a = uMVP * vec4(aPos, 1.0), b = uMVP * vec4(aOther, 1.0);
+  const float NEAR = 0.12;
+  vec4 a0 = a;
+  if (a.w < NEAR && b.w > NEAR) a = mix(a, b, (NEAR - a.w) / (b.w - a.w));
+  else if (b.w < NEAR && a.w > NEAR) b = mix(b, a0, (NEAR - b.w) / (a0.w - b.w));
+  vec2 dir = (b.xy / b.w - a.xy / a.w) * uViewport;
+  dir = length(dir) > 1e-6 ? normalize(dir) : vec2(1.0, 0.0);
+  a.xy += vec2(-dir.y, dir.x) * aSide / uViewport * a.w;
+  vColor = aColor;
+  gl_Position = a;
+}`;
+const LINE_FS = `
+precision mediump float;
+varying vec4 vColor;
+void main() { gl_FragColor = vColor; }`;
+const POINT_VS = `
 attribute vec3 aPos; attribute vec4 aColor; attribute float aSize;
 uniform mat4 uMVP;
 varying vec4 vColor;
-void main() {
-  vColor = aColor;
-  gl_Position = uMVP * vec4(aPos, 1.0);
-  gl_PointSize = aSize * 14.0 / max(gl_Position.w, 0.1);
-}`;
-const LINE_FS = `
-precision highp float;
+void main() { vColor = aColor; gl_Position = uMVP * vec4(aPos, 1.0); gl_PointSize = aSize; }`;
+const POINT_FS = `
+precision mediump float;
 varying vec4 vColor;
-void main() { gl_FragColor = vColor; }`;
+void main() {
+  float r = length(gl_PointCoord - 0.5);
+  if (r > 0.5) discard;
+  gl_FragColor = vec4(vColor.rgb, vColor.a * (1.0 - smoothstep(0.38, 0.5, r)));
+}`;
 
-const hexRgb = hex => [1, 3, 5].map(i => parseInt(hex.substr(i, 2), 16) / 255);
+const hexRgb = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255);
 function mixRgb(c1, c2, t) {
   const a = hexRgb(c1), b = hexRgb(c2);
   return a.map((v, i) => v + (b[i] - v) * t);
 }
-function rgbaOf(css, alpha = 1) {
-  if (css.startsWith('#')) return [...hexRgb(css), alpha];
-  const m = css.match(/rgba?\(([^)]+)\)/);
-  if (m) {
-    const p = m[1].split(',').map(Number);
-    return [p[0] / 255, p[1] / 255, p[2] / 255, (p[3] === undefined ? 1 : p[3]) * alpha];
-  }
-  return [1, 1, 1, alpha];
+
+/** Convex hull (monotone chain) of [x, y] points, counter-clockwise. */
+function hull(points) {
+  const pts = [...points].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const half = list => {
+    const out = [];
+    for (const p of list) {
+      while (out.length > 1) {
+        const [a, b] = out.slice(-2);
+        if ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) > 0) break;
+        out.pop();
+      }
+      out.push(p);
+    }
+    return out.slice(0, -1);
+  };
+  return [...half(pts), ...half(pts.reverse())];
 }
 
-function mvpMatrix(w, h) {
-  // Same camera as buildView(), expressed as matrices.
-  const { yaw, pitch, dist } = state.cam;
-  const yr = yaw * Math.PI / 180, pr = pitch * Math.PI / 180;
-  const target = [0, 0, 0.7];
-  const eye = add(target, [Math.sin(yr) * Math.cos(pr), -Math.cos(yr) * Math.cos(pr),
-                           Math.sin(pr)].map(x => x * dist));
-  const fwd = norm(sub(target, eye));
-  let right = cross(fwd, [0, 0, 1]);
-  if (len(right) < 1e-6) right = [1, 0, 0];
-  right = norm(right);
-  const up = cross(right, fwd);
-  const focal = Math.min(w, h * 1.5) * 1.05;
-  const f = 2 * focal / h;             // proj[1][1]
-  const aspect = w / h, near = 0.1, far = 120;
-  const proj = new Float32Array(16);
-  proj[0] = f / aspect; proj[5] = f;
-  proj[10] = (far + near) / (near - far); proj[11] = -1;
-  proj[14] = 2 * far * near / (near - far);
-  const viewM = new Float32Array(16);
-  const rows = [right, up, mul(fwd, -1)];
-  for (let r = 0; r < 3; r++) {
-    viewM[r] = rows[r][0]; viewM[4 + r] = rows[r][1]; viewM[8 + r] = rows[r][2];
-    viewM[12 + r] = -dot(rows[r], eye);
+const newMesh = () => ({ pos: [], norm: [], col: [], emis: [] });
+function tri(M, a, b, c, color, normal = null, emis = 0) {
+  const n = normal || norm(cross(sub(b, a), sub(c, a)));
+  for (const p of [a, b, c]) {
+    M.pos.push(...p); M.norm.push(...n); M.col.push(...color); M.emis.push(emis);
   }
-  viewM[15] = 1;
-  const out = new Float32Array(16);
-  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) {
-    let sum = 0;
-    for (let k = 0; k < 4; k++) sum += proj[k * 4 + r] * viewM[c * 4 + k];
-    out[c * 4 + r] = sum;
-  }
-  return { mvp: out, eye };
+}
+function quad(M, a, b, c, d, color, normal = null, emis = 0) {
+  tri(M, a, b, c, color, normal, emis);
+  tri(M, a, c, d, color, normal, emis);
+}
+function box(M, origin, ex, ey, ez, color) {
+  const p = (i, j, k) => add(origin, add(add(mul(ex, i), mul(ey, j)), mul(ez, k)));
+  quad(M, p(0, 0, 1), p(1, 0, 1), p(1, 1, 1), p(0, 1, 1), color);
+  quad(M, p(1, 0, 0), p(0, 0, 0), p(0, 1, 0), p(1, 1, 0), color);
+  quad(M, p(1, 0, 1), p(1, 0, 0), p(1, 1, 0), p(1, 1, 1), color);
+  quad(M, p(0, 0, 0), p(0, 0, 1), p(0, 1, 1), p(0, 1, 0), color);
+  quad(M, p(0, 1, 1), p(1, 1, 1), p(1, 1, 0), p(0, 1, 0), color);
+  quad(M, p(0, 0, 0), p(1, 0, 0), p(1, 0, 1), p(0, 0, 1), color);
+}
+function sphere(M, C, r, color, emis = 0) {
+  const latSeg = 16, lonSeg = 32;
+  const sph = (i, j) => {
+    const la = -Math.PI / 2 + i * Math.PI / latSeg, lo = j * 2 * Math.PI / lonSeg;
+    return add(C, mul([Math.cos(la) * Math.cos(lo), Math.cos(la) * Math.sin(lo), Math.sin(la)], r));
+  };
+  for (let i = 0; i < latSeg; i++) for (let j = 0; j < lonSeg; j++)
+    quad(M, sph(i, j), sph(i, j + 1), sph(i + 1, j + 1), sph(i + 1, j), color,
+      norm(sub(sph(i + 0.5, j + 0.5), C)), emis);
+}
+function tube(M, a, b, r0, r1, color) {
+  const axis = norm(sub(b, a));
+  const e1 = norm(cross(axis, Math.abs(axis[2]) < 0.9 ? [0, 0, 1] : [1, 0, 0])), e2 = cross(axis, e1);
+  const rim = (c, r, k) => add(c, mul(add(mul(e1, Math.cos(k * Math.PI / 6)), mul(e2, Math.sin(k * Math.PI / 6))), r));
+  for (let k = 0; k < 12; k++) quad(M, rim(a, r0, k), rim(a, r0, k + 1), rim(b, r1, k + 1), rim(b, r1, k), color);
 }
 
-function renderGL(evals, selEval) {
+/** Radii the shader's shadow test shares with the drawn gnomon. */
+const gnomonShape = dial => dial.type === 3 ? { rod: 0.06, head: 0.1, flat: 0 }
+  : { rod: dial.type === 2 && dial.gnomonLock ? 0.022 : 0.012, head: 0, flat: 1 };
+
+function renderGL(evals, selEval, w, h) {
   glCanvas.style.display = '';
-  canvas.style.display = '';
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const w = glCanvas.clientWidth, h = glCanvas.clientHeight;
-  for (const c of [glCanvas, canvas]) {
-    if (c.width !== w * dpr || c.height !== h * dpr) { c.width = w * dpr; c.height = h * dpr; }
-  }
-  view = buildView(w, h);
-  const { mvp, eye } = mvpMatrix(w, h);
-  const day = Math.max(0, Math.min(1, (selEval.a.alt + 6) / 30));
-  const ambient = 0.32 + 0.3 * day;
+  sizeCanvas(glCanvas, w, h, dpr);
+  sizeCanvas(canvas, w, h, dpr);
+  const mvp = viewMatrix(view);
+  const { day, dim, zenith, horizon } = skyColors(selEval.a);
+  const exposure = 1 - 0.55 * (1 - dim) / 0.75;
+  const ambient = 0.42 + 0.12 * day;
 
   gl.viewport(0, 0, glCanvas.width, glCanvas.height);
-  const sky = mixRgb('#0a1020', '#7fb2d9', day * (1 - 0.75 * (selEval.a.moon?.eclipseObsc || 0)));
-  gl.clearColor(sky[0], sky[1], sky[2], 1);
   gl.enable(gl.DEPTH_TEST);
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.disable(gl.CULL_FACE);
+  gl.clearColor(horizon[0], horizon[1], horizon[2], 1);
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
-  // Geometry accumulators
-  const mesh = { pos: [], norm: [], col: [], plate: [], emis: [] };
-  const lines = { pos: [], col: [] };
+  const mesh = newMesh(), plates = [], texts = [];
+  const lines = { pos: [], other: [], col: [], side: [] };
   const points = { pos: [], col: [], size: [] };
-  const plates = []; // per-dial plate meshes, drawn with shadow uniforms
-  const texts = [];
-
-  const tri = (M, a, b, c, color, normal = null, plate = 0, emis = 0) => {
-    const n = normal || norm(cross(sub(b, a), sub(c, a)));
-    for (const p of [a, b, c]) {
-      M.pos.push(...p); M.norm.push(...n); M.col.push(...color);
-      M.plate.push(plate); M.emis.push(emis);
+  const seg = (a, b, rgba, width) => {
+    const s = width * dpr;
+    for (const [p, q, side] of [[a, b, s], [a, b, -s], [b, a, -s], [b, a, -s], [a, b, -s], [b, a, s]]) {
+      lines.pos.push(...p); lines.other.push(...q); lines.col.push(...rgba); lines.side.push(side);
     }
   };
-  const quad = (M, a, b, c, d, color, normal = null, plate = 0, emis = 0) => {
-    tri(M, a, b, c, color, normal, plate, emis);
-    tri(M, a, c, d, color, normal, plate, emis);
+  const line = (pts, color, width = 1.5, alpha = 1, layer = 4, dashed = false) => {
+    const rgba = [...hexRgb(color), alpha];
+    for (let i = 0; i + 1 < pts.length; i++) {
+      if (!dashed) { seg(pts[i], pts[i + 1], rgba, width); continue; }
+      const step = sub(pts[i + 1], pts[i]);
+      for (let k = 0; k < 7; k++)
+        seg(add(pts[i], mul(step, k / 7)), add(pts[i], mul(step, (k + 0.55) / 7)), rgba, width);
+    }
   };
-  const box = (M, origin, ex, ey, ez, color) => {
-    const p = (i, j, k) => add(origin, add(add(mul(ex, i), mul(ey, j)), mul(ez, k)));
-    quad(M, p(0,0,1), p(1,0,1), p(1,1,1), p(0,1,1), color, norm(ez));
-    quad(M, p(1,0,0), p(0,0,0), p(0,1,0), p(1,1,0), color, mul(norm(ez), -1));
-    quad(M, p(1,0,1), p(1,0,0), p(1,1,0), p(1,1,1), color, norm(ex));
-    quad(M, p(0,0,0), p(0,0,1), p(0,1,1), p(0,1,0), color, mul(norm(ex), -1));
-    quad(M, p(0,1,1), p(1,1,1), p(1,1,0), p(0,1,0), color, norm(ey));
-    quad(M, p(0,0,0), p(1,0,0), p(1,0,1), p(0,0,1), color, mul(norm(ey), -1));
+  const point = (p, color, size) => {
+    points.pos.push(...p); points.col.push(...hexRgb(color), 1); points.size.push(size * dpr);
   };
-  const seg = (a, b, colorCss, alpha = 1) => {
-    const c = rgbaOf(colorCss, alpha);
-    lines.pos.push(...a, ...b); lines.col.push(...c, ...c);
-  };
-  const polyline = (pts, colorCss, alpha = 1) => {
-    for (let i = 0; i + 1 < pts.length; i++) seg(pts[i], pts[i + 1], colorCss, alpha);
-  };
-  const point = (p, colorCss, size, alpha = 1) => {
-    points.pos.push(...p); points.col.push(...rgbaOf(colorCss, alpha)); points.size.push(size);
-  };
-  const text = (p3, str, color = '#fff', size = 12, bold = false) =>
-    texts.push({ p3, str, color, size, bold });
 
-  // Ground + grid
-  const spread = Math.max(7, state.dials.length * 2.6);
-  quad(mesh, [-spread, -5, 0], [spread, -5, 0], [spread, 6, 0], [-spread, 6, 0],
-       mixRgb('#23261f', '#8a9a6b', day), [0, 0, 1]);
-  for (let gx = -Math.floor(spread); gx <= spread; gx += 2)
-    seg([gx, -5, 0.01], [gx, 6, 0.01], '#ffffff', 0.10);
-  for (let gy = -4; gy <= 6; gy += 2)
-    seg([-spread, gy, 0.01], [spread, gy, 0.01], '#ffffff', 0.10);
+  // Ground: a wide disc that fades into the haze at the horizon.
+  const grass = mixRgb('#20261f', '#8b9c68', day);
+  const ground = newMesh();
+  const spoke = (k, r) => [r * Math.cos(k * Math.PI / 24), r * Math.sin(k * Math.PI / 24), 0];
+  const haze = r => grass.map((v, i) => v + (horizon[i] - v) * clamp((r - 16) / 60, 0, 1) ** 0.7);
+  const rings = [0, 16, 24, 36, 56, 90];
+  for (let i = 0; i + 1 < rings.length; i++) for (let k = 0; k < 48; k++) {
+    const [r0, r1] = [rings[i], rings[i + 1]];
+    for (const [kk, r] of [[k, r0], [k, r1], [k + 1, r1], [k, r0], [k + 1, r1], [k + 1, r0]]) {
+      ground.pos.push(...spoke(kk, r)); ground.norm.push(0, 0, 1);
+      ground.col.push(...haze(r)); ground.emis.push(clamp((r - 16) / 60, 0, 1));
+    }
+  }
+  const spread = Math.ceil(Math.max(7, state.dials.length * 2.6) / 2) * 2;
+  for (let gx = -spread; gx <= spread; gx += 2) line([[gx, -6, 0.01], [gx, 6, 0.01]], '#ffffff', 1, 0.09);
+  for (let gy = -6; gy <= 6; gy += 2) line([[-spread, gy, 0.01], [spread, gy, 0.01]], '#ffffff', 1, 0.09);
 
   evals.forEach((ev, index) => {
     const { dial, a, b } = ev;
-    const O = dialOrigin(dial, index);
-    const color = PALETTE[index % PALETTE.length];
-    const isSel = dial.id === state.selectedId;
+    const { O, post } = dialLayout(dial, index, a.normal);
+    const onFace = faceMapper(O, a);
     const at = p => add(O, p);
-    const onFace = (du, dv, lift = 0) =>
-      add(O, add(add(mul(a.u, du), mul(a.v, dv)), mul(a.normal, lift)));
-    const facing = dot(a.normal, sub(eye, O)) > 0;
+    const isSel = dial.id === selected().id;
 
-    if (state.show.compass) {
-      const C = [O[0], O[1], 0.02], r = 2.15, ring = [];
-      for (let k = 0; k <= 48; k++) {
-        const t = k / 48 * 2 * Math.PI;
-        ring.push([C[0] + r * Math.sin(t), C[1] + r * Math.cos(t), 0.02]);
-      }
-      polyline(ring, '#ffffff', 0.35);
-      for (const [label, dx, dy, c] of [['N',0,1,'#e85d4f'],['E',1,0,'#ffffff'],
-                                        ['S',0,-1,'#ffffff'],['W',-1,0,'#ffffff']]) {
-        seg([C[0] + dx * (r - 0.25), C[1] + dy * (r - 0.25), 0.02],
-            [C[0] + dx * r, C[1] + dy * r, 0.02], c, 0.9);
-        if (state.show.labels)
-          text([C[0] + dx * (r + 0.32), C[1] + dy * (r + 0.32), 0.05], label, c, 13, label === 'N');
-      }
-      if (Math.abs(effMagnetic(dial)) > 0.05) {
-        const t = effMagnetic(dial) * Math.PI / 180;
-        seg(C, [C[0] + r * Math.sin(t), C[1] + r * Math.cos(t), 0.03], '#4fc3d9', 0.9);
-        if (state.show.labels)
-          text([C[0] + (r + 0.35) * Math.sin(t), C[1] + (r + 0.35) * Math.cos(t), 0.05],
-               'mag N', '#4fc3d9', 11);
-      }
-    }
-
-    // Pedestal / wall
-    if (dial.type === 1) {
-      box(mesh, onFace(-1.95, -1.55, -0.32), mul(a.u, 3.9), mul(a.v, 3.1),
-          mul(a.normal, 0.16), mixRgb('#3a2f2c', '#9a7a68', day));
+    // Pedestal / wall, and what they cast on the grass
+    const stone = mixRgb('#3a3a40', '#a39a8b', day);
+    const casters = [];
+    if (post) {
+      const { c, hw, top, plinth } = post;
+      box(mesh, [c[0] - hw, c[1] - hw, 0], [2 * hw, 0, 0], [0, 2 * hw, 0], [0, 0, top], stone);
+      if (plinth) box(mesh, [c[0] - 0.42, c[1] - 0.42, 0], [0.84, 0, 0], [0, 0.84, 0], [0, 0, 0.1], stone);
+      for (const [x, y] of [[-hw, -hw], [hw, -hw], [hw, hw], [-hw, hw]])
+        casters.push([c[0] + x, c[1] + y, 0], [c[0] + x, c[1] + y, top]);
+      casters.push(...plateRim(dial, onFace));
     } else {
-      const hw = 0.62;
-      box(mesh, [O[0] - hw, -hw, 0], [2 * hw, 0, 0], [0, 2 * hw, 0],
-          [0, 0, O[2] - 0.07], mixRgb('#2c2c30', '#8d8578', day));
+      box(mesh, onFace(-1.95, -1.55, -0.34), mul(a.u, 3.9), mul(a.v, 3.1), mul(a.normal, 0.27),
+        mixRgb('#4a3b37', '#a88570', day));
+      for (const [du, dv] of [[-1.95, -1.55], [1.95, -1.55], [1.95, 1.55], [-1.95, 1.55]])
+        casters.push(onFace(du, dv, -0.34), onFace(du, dv, -PLATE_THICKNESS));
+    }
+    if (a.above && a.sun[2] > 0.05) {
+      const sz = Math.max(a.sun[2], 0.2); // keep sunset shadows on the lawn
+      const foot = hull(casters.map(p => [p[0] - a.sun[0] / sz * Math.max(p[2], 0), p[1] - a.sun[1] / sz * Math.max(p[2], 0)]));
+      const z = 0.012 + index * 0.0005, dark = grass.map(v => v * 0.62);
+      for (let k = 1; k + 1 < foot.length; k++)
+        tri(mesh, [...foot[0], z], [...foot[k], z], [...foot[k + 1], z], dark, [0, 0, 1]);
     }
 
-    // Plate (own mesh: fragment shader casts the penumbra shadow on it)
-    const plateMesh = { pos: [], norm: [], col: [], plate: [], emis: [] };
-    const plateCol = mixRgb('#4a4238', '#e6d7b8', day);
-    let rim = [];
-    if (dial.type === 1) {
-      const corners = [[-1.65,-1.25],[1.65,-1.25],[1.65,1.25],[-1.65,1.25]];
-      rim = corners.map(([du, dv]) => onFace(du, dv));
-      quad(plateMesh, rim[0], rim[1], rim[2], rim[3], plateCol, a.normal, 1);
-    } else {
-      const ringPts = [];
-      for (let k = 0; k < 56; k++) {
-        const t = k / 56 * 2 * Math.PI;
-        ringPts.push(onFace(1.65 * Math.cos(t), 1.65 * Math.sin(t)));
-      }
-      rim = ringPts;
-      for (let k = 0; k < 56; k++)
-        tri(plateMesh, O, ringPts[k], ringPts[(k + 1) % 56], plateCol, a.normal, 1);
-    }
+    // Plate: rim in the common mesh, face on its own for the shadow shader.
+    const plateCol = mixRgb('#8a7e69', '#efe2c6', day);
+    const rim = plateRim(dial, onFace), under = plateRim(dial, onFace, -PLATE_THICKNESS);
+    rim.forEach((p, k) => {
+      const j = (k + 1) % rim.length;
+      quad(mesh, under[k], under[j], rim[j], p, plateCol.map(v => v * 0.72));
+    });
+    const plateMesh = newMesh();
+    for (let k = 0; k < rim.length; k++)
+      tri(plateMesh, O, rim[k], rim[(k + 1) % rim.length], plateCol, a.normal);
+    for (let k = 0; k < rim.length; k++)
+      tri(mesh, onFace(0, 0, -PLATE_THICKNESS), under[(k + 1) % rim.length], under[k], plateCol.map(v => v * 0.7));
     plates.push({ mesh: plateMesh, ev, O });
-    polyline([...rim, rim[0]], isSel ? color : '#3c2d19', isSel ? 0.95 : 0.7);
 
+    // Gnomon
+    const brass = mixRgb('#7d6430', '#d9a84e', day);
+    const shape = gnomonShape(dial);
     if (dial.type === 3) {
-      const ellipse = [];
-      for (let k = 0; k <= 64; k++) {
-        const t = k / 64 * 2 * Math.PI;
-        ellipse.push(onFace(1.5 * Math.cos(t),
-          1.5 * Math.sin(dial.lat * Math.PI / 180) * Math.sin(t), 0.012));
-      }
-      polyline(ellipse, '#46341e', 0.85);
-      seg(onFace(0, -1.1, 0.012), onFace(0, 1.1, 0.012), '#7a5a1e', 0.9);
-    }
-    // Hour lines + numerals
-    for (const hl of a.hours) {
-      if (dial.type === 3) {
-        point(onFace(hl.du, hl.dv, 0.02), '#46341e', 5);
-        if (state.show.numerals && facing)
-          text(onFace(hl.du * 1.14, hl.dv * 1.14, 0.03), String(hl.hour), '#4a3820', 11, hl.hour === 12);
-        continue;
-      }
-      if (!hl.valid) continue;
-      let rEnd = 1.52;
-      if (dial.type === 1)
-        rEnd = Math.min(1.58 / Math.max(Math.abs(hl.du), 1e-6),
-                        1.18 / Math.max(Math.abs(hl.dv), 1e-6));
-      seg(onFace(hl.du * 0.16, hl.dv * 0.16, 0.012),
-          onFace(hl.du * rEnd, hl.dv * rEnd, 0.012),
-          hl.hour === 12 ? '#8a3b2e' : '#46341e', 0.8);
-      if (state.show.numerals && facing)
-        text(onFace(hl.du * (rEnd - 0.17), hl.dv * (rEnd - 0.17), 0.03),
-             String(hl.hour), '#4a3820', 11, hl.hour === 12);
-    }
-
-    if (state.show.sunpath) {
-      let pts = [];
-      for (let m = 0; m <= 1440; m += 20) {
-        const e = evaluate(dial, state.dateA, m);
-        if (e.alt > -1) pts.push(at(mul(e.sun, 3.2)));
-        else { if (pts.length > 1) polyline(pts, '#e8a33d', 0.45); pts = []; }
-      }
-      if (pts.length > 1) polyline(pts, '#e8a33d', 0.45);
-    }
-
-    if (state.show.analemma && isSel) {
-      const year = Number(state.dateA.slice(0, 4)), pts = [];
-      for (let doy = 0; doy < 365; doy += 3) {
-        const ds = new Date(Date.UTC(year, 0, 1 + doy)).toISOString().slice(0, 10);
-        const e = evaluate(dial, ds, state.clockMin);
-        if (e.shadowValid && e.shadowLen < 2.4)
-          pts.push(at(add(e.tipShadow, mul(e.normal, 0.02))));
-      }
-      if (pts.length > 2) {
-        polyline([...pts, pts[0]], '#b48ce8', 0.85);
-        pts.forEach((p, i) => { if (i % 10 === 0) point(p, '#b48ce8', 3, 0.9); });
-        if (state.show.labels) text(pts[0], 'analemma', '#cdb0f2', 11);
-      }
-    }
-
-    if (state.show.clockcurves && isSel) {
-      for (const curve of clockCurves(dial)) {
-        const pts = curve.pts.filter(([du, dv]) => Math.abs(du) < 1.7 && Math.abs(dv) < 1.7)
-          .map(([du, dv]) => onFace(du, dv, 0.02));
-        if (pts.length > 4) polyline(pts, '#148f77', 0.85);
-        const labelPt = curve.pts.reduce((best, p) =>
-          Math.abs(p[2] - 80) < Math.abs(best[2] - 80) ? p : best, curve.pts[0] || [9, 9, 0]);
-        if (Math.abs(labelPt[0]) < 1.6 && Math.abs(labelPt[1]) < 1.6)
-          text(onFace(labelPt[0], labelPt[1], 0.04), String(curve.hour), '#148f77', 11, true);
-      }
-    }
-
-    if (state.show.exotic && isSel) {
-      for (const curve of exoticCurves(dial)) {
-        const pts = curve.pts.filter(([du, dv]) => Math.abs(du) < 1.7 && Math.abs(dv) < 1.7)
-          .map(([du, dv]) => onFace(du, dv, 0.018));
-        if (pts.length > 4) polyline(pts, curve.color, 0.75);
-        const lp = curve.pts.reduce((best, p) =>
-          Math.abs(p[2]) < Math.abs(best[2]) ? p : best, curve.pts[0] || [9, 9, 0]);
-        if (Math.abs(lp[0]) < 1.6 && Math.abs(lp[1]) < 1.6)
-          text(onFace(lp[0], lp[1], 0.035), curve.label, curve.color, 9, true);
-      }
-    }
-
-    // Shadow tip markers (the shadow itself is shaded on the plate)
-    const tipMark = (e, c) => {
-      if (!e.shadowValid) return;
-      const cap = p => len(p) > 3.1 ? mul(p, 3.1 / len(p)) : p;
-      const lift = mul(e.normal, 0.03);
-      seg(at(add(dial.type === 3 ? e.basePt : [0, 0, 0], lift)), at(add(cap(e.tipShadow), lift)), c, 0.45);
-      point(at(add(cap(e.tipShadow), lift)), c, 5, 0.95);
-    };
-    if (b) tipMark(b, '#4fc3d9');
-    tipMark(a, '#14100a');
-
-    // Gnomon (both faces via disabled culling) + style edge + nodus
-    if (dial.type === 3) {
-      tri(mesh, at(a.basePt), at(add(a.basePt, mul(a.u, 0.07))), at(a.tip),
-          mixRgb('#6b5322', '#d9a84e', day));
-      point(at(add(a.tip, [0, 0, 0.09])), '#d9a84e', 9);
-      if (state.show.labels)
-        text(at(add(a.basePt, [0, -0.35, 0.02])), 'stand here (date scale)', '#7a5a1e', 10);
+      const top = add(a.tip, mul(a.normal, -2 * shape.head));
+      tube(mesh, at(a.basePt), at(top), shape.rod * 1.15, shape.rod, brass);
+      sphere(mesh, at(add(a.tip, mul(a.normal, -shape.head))), shape.head, brass);
     } else {
-      tri(mesh, at([0, 0, 0]), at(a.basePt), at(a.tip), mixRgb('#6b5322', '#d9a84e', day));
-    }
-    seg(at([0, 0, 0]), at(a.tip), '#f2c66d', 0.95);
-    point(at(a.tip), '#ffe1a0', 5);
-    const misalign = Math.acos(Math.min(1, Math.abs(dot(norm(a.style), norm(a.polarAxis)))))
-                     * 180 / Math.PI;
-    if (misalign > 0.6)
-      seg(at([0, 0, 0]), at(mul(a.polarAxis, len(a.tip) || 1)), '#e85d4f', 0.85);
-
-    // Suns
-    const sunBall = (e, r, colCss) => {
-      const C = at(mul(e.sun, 3.2)), col = hexRgb(colCss);
-      const latSeg = 8, lonSeg = 12;
-      const sph = (la, lo) => add(C, [r * Math.cos(la) * Math.cos(lo),
-                                      r * Math.cos(la) * Math.sin(lo), r * Math.sin(la)]);
-      for (let i = 0; i < latSeg; i++) for (let j = 0; j < lonSeg; j++) {
-        const la0 = -Math.PI / 2 + i * Math.PI / latSeg, la1 = la0 + Math.PI / latSeg;
-        const lo0 = j * 2 * Math.PI / lonSeg, lo1 = lo0 + 2 * Math.PI / lonSeg;
-        quad(mesh, sph(la0, lo0), sph(la0, lo1), sph(la1, lo1), sph(la1, lo0),
-             col, norm(sub(sph((la0 + la1) / 2, (lo0 + lo1) / 2), C)), 0, 1);
-      }
-      return C;
-    };
-    if (a.above) {
-      const sunPos = sunBall(a, 0.17, '#ffd66e');
-      if (a.shadowValid) {
-        seg(sunPos, at(a.tip), '#ffd66e', 0.35);
-        seg(at(a.tip), at(a.tipShadow), '#ffd66e', 0.35);
-      }
-      if (state.show.labels) text(add(sunPos, [0, 0, 0.34]), '☀ A', '#ffd66e', 12, true);
-    }
-    if (b && b.above) {
-      const sunPos = sunBall(b, 0.12, '#8cdcf0');
-      if (state.show.labels) text(add(sunPos, [0, 0, 0.3]), '☀ B', '#9fdcf0', 11);
-    }
-    if (a.moon && a.moon.eclipseObsc > 0.02 && a.above) {
-      point(at(mul(a.moon.vec, 3.2)), '#10141c', 13);
-      if (state.show.labels)
-        text(add(at(mul(a.sun, 3.2)), [0, 0, 0.55]),
-          `eclipse ${(a.moon.eclipseObsc * 100).toFixed(0)}%`, '#ffd9a0', 12, true);
-    } else if (state.show.moon && a.moon && a.moon.alt > 0) {
-      point(at(mul(a.moon.vec, 3.2)), '#dfe8f2', 11);
-      if (state.show.labels)
-        text(add(at(mul(a.moon.vec, 3.2)), [0, 0, 0.32]), '☾', '#dfe8f2', 13);
-      const denom = dot(a.moon.vec, a.normal);
-      if (a.moon.illum > 0.25 && denom > 0.05) {
-        const t = dot(a.tip, a.normal) / denom;
-        const moonShadow = sub(a.tip, mul(a.moon.vec, t));
-        if (len(moonShadow) < 2.2) {
-          seg(at(a.basePt), at(moonShadow), '#bed2f0', 0.8);
-          point(at(moonShadow), '#cfe0f4', 6);
+      if (len(a.basePt) > 1e-6) {
+        const side = mul(norm(cross(a.normal, a.basePt)), 0.012);
+        for (const s of [1, -1]) {
+          const o = mul(side, s);
+          tri(mesh, at(o), at(add(a.basePt, o)), at(add(a.tip, o)), brass);
         }
+        quad(mesh, at(add(a.basePt, side)), at(sub(a.basePt, side)), at(sub(a.tip, side)), at(add(a.tip, side)), brass);
       }
+      tube(mesh, O, at(a.tip), shape.rod, shape.rod, brass);
     }
 
-    if (state.show.labels) {
-      text([O[0], O[1] - 2.75, 0.06], `${dial.name}  ${fmtLatLon(dial)}`,
-           isSel ? '#ffd9a0' : '#eeeeee', 13, isSel);
-      if (!a.shadowValid)
-        text(add(O, [0, 0, 2.05]),
-             a.polar === -1 ? 'polar night' : !a.above ? 'night — no shadow' : 'Sun behind the face',
-             '#ffb59a', 12, true);
+    // Suns and Moon
+    if (a.above) {
+      const C = at(mul(a.sun, SKY_R));
+      sphere(mesh, C, SUN_BALL_R, hexRgb('#ffd66e'), 1);
+      if (eclipsed(a)) {
+        // Unlit Moon in front of the Sun: indistinguishable from the sky.
+        const m = moonOverSun(a, SUN_BALL_R);
+        const toEye = mul(norm(sub(view.eye, C)), SUN_BALL_R * 2.2);
+        const ray = norm(sub(add(C, m.offset), view.eye));
+        const sky = Math.max(0, Math.min(1, ray[2] / 0.55));
+        const under = ray[2] < 0 ? grass.map(v => v * exposure) : horizon.map((v, i) => v + (zenith[i] - v) * sky * sky * (3 - 2 * sky));
+        sphere(mesh, add(add(C, m.offset), toEye), m.radius * 0.99, under.map(v => v * 0.8), 1);
+      }
     }
+    if (b && b.above) sphere(mesh, at(mul(b.sun, SKY_R)), 0.12, hexRgb('#8cdcf0'), 1);
+    if (state.show.moon && a.moon.alt > 0 && !eclipsed(a)) {
+      const C = at(mul(a.moon.vec, SKY_R));
+      sphere(mesh, C, 0.13, mixRgb('#5b6472', '#eef3fa', Math.sqrt(a.moon.illum)), 1);
+    }
+
+    dialLines(ev, O, onFace, line, point, isSel, PALETTE[index % PALETTE.length]);
+    dialTexts(ev, O, onFace, (...args) => texts.push(args), isSel, day > 0.25 ? '#4a3820' : '#1c150a');
   });
 
   // --- draw ---
-  const createdBuffers = [];
-  const upload = (data, itemSize) => {
+  const buffers = [];
+  const bind = (loc, data, size) => {
+    if (loc === undefined || loc < 0) return;
     const buf = gl.createBuffer();
-    createdBuffers.push(buf);
+    buffers.push(buf);
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STREAM_DRAW);
-    return { buf, itemSize };
-  };
-  const bindAttr = (loc, uploaded) => {
-    if (loc < 0) return;
-    gl.bindBuffer(gl.ARRAY_BUFFER, uploaded.buf);
     gl.enableVertexAttribArray(loc);
-    gl.vertexAttribPointer(loc, uploaded.itemSize, gl.FLOAT, false, 0, 0);
+    gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
   };
-  const drawMesh = (M, plateEv) => {
+  const use = P => {
     for (let i = 0; i < 8; i++) gl.disableVertexAttribArray(i);
-    const P = glPrograms.mesh;
     gl.useProgram(P.prog);
-    gl.uniformMatrix4fv(P.unis.uMVP, false, mvp);
-    gl.uniform3fv(P.unis.uSunDir, selEval.a.sun);
-    gl.uniform1f(P.unis.uAmbient, ambient);
-    gl.uniform1f(P.unis.uPenumbra, state.penumbra * (1 + 6 * (selEval.a.moon?.eclipseObsc || 0)));
-    gl.uniform1f(P.unis.uEclipse, selEval.a.moon?.eclipseObsc || 0);
-    if (plateEv) {
-      const { ev, O } = plateEv;
-      gl.uniform1f(P.unis.uIsPlate, 1);
-      gl.uniform3fv(P.unis.uGnomon0, ev.dial.type === 3 ? add(O, ev.a.basePt) : O);
-      gl.uniform3fv(P.unis.uGnomon1, ev.dial.type === 3
-        ? add(O, add(ev.a.basePt, mul(ev.a.u, 0.07))) : add(O, ev.a.basePt));
-      gl.uniform3fv(P.unis.uGnomon2, add(O, ev.a.tip));
-      gl.uniform3fv(P.unis.uPlateNormal, ev.a.normal);
-      gl.uniform3fv(P.unis.uSunA, ev.a.sun);
-      gl.uniform3fv(P.unis.uSunB, ev.b ? ev.b.sun : ev.a.sun);
-      gl.uniform1f(P.unis.uShadowA, ev.a.shadowValid ? 1 : 0);
-      gl.uniform1f(P.unis.uShadowB, ev.b && ev.b.shadowValid ? 1 : 0);
-      gl.uniform3fv(P.unis.uSunDir, ev.a.sun);
-    } else {
-      gl.uniform1f(P.unis.uIsPlate, 0);
-      gl.uniform1f(P.unis.uShadowA, 0);
-      gl.uniform1f(P.unis.uShadowB, 0);
+    if (P.unis.uMVP) gl.uniformMatrix4fv(P.unis.uMVP, false, mvp);
+    return P;
+  };
+
+  const S = use(glPrograms.sky);
+  gl.depthMask(false);
+  gl.uniform3fv(S.unis.uFwd, view.fwd);
+  gl.uniform3fv(S.unis.uRight, view.right);
+  gl.uniform3fv(S.unis.uUp, view.up);
+  gl.uniform2f(S.unis.uHalf, w / 2 / view.focal, h / 2 / view.focal);
+  gl.uniform3fv(S.unis.uZenith, zenith);
+  gl.uniform3fv(S.unis.uHorizon, horizon);
+  bind(S.locs.aPos, [-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1], 2);
+  gl.drawArrays(gl.TRIANGLES, 0, 6);
+  gl.depthMask(true);
+
+  const drawMesh = (M, plate) => {
+    const P = use(glPrograms.mesh), U = P.unis;
+    const e = (plate ? plate.ev : selEval).a;
+    const byMoon = !e.above && state.show.moon && moonlit(e);
+    const total = e.above && e.moon.eclipseKind === 2;
+    gl.uniform3fv(U.uLightDir, byMoon ? e.moon.vec : e.sun);
+    gl.uniform1f(U.uDirect, byMoon ? 0.75 * e.moon.illum : e.above && !total ? 1 : 0);
+    gl.uniform1f(U.uAmbient, plate ? (e.above ? 0.3 : 0.5) : ambient);
+    gl.uniform1f(U.uExposure, exposure);
+    gl.uniform1f(U.uPenumbra, state.penumbra);
+    gl.uniform1f(U.uIsPlate, plate ? 1 : 0);
+    if (plate) {
+      const { ev: { dial, b }, O } = plate, shape = gnomonShape(dial);
+      const veil = x => x && eclipsed(x) ? [...x.moon.vec, x.moon.moonRadius * Math.PI / 180] : [0, 0, 0, 0];
+      gl.uniform3fv(U.uCentre, O);
+      gl.uniform3fv(U.uFoot, add(O, e.basePt));
+      gl.uniform3fv(U.uTip, add(O, e.tip));
+      gl.uniform1f(U.uRod, shape.rod);
+      gl.uniform1f(U.uHead, shape.head);
+      gl.uniform1f(U.uFlat, shape.flat);
+      gl.uniform3fv(U.uPlateNormal, e.normal);
+      gl.uniform3fv(U.uSunA, byMoon ? e.moon.vec : e.sun);
+      gl.uniform4fv(U.uMoonA, veil(e));
+      gl.uniform1f(U.uShadowA, e.shadowValid || byMoon ? 1 : 0);
+      gl.uniform3fv(U.uSunB, b ? b.sun : e.sun);
+      gl.uniform4fv(U.uMoonB, veil(b));
+      gl.uniform1f(U.uShadowB, b && b.shadowValid ? 1 : 0);
     }
-    bindAttr(P.locs.aPos, upload(M.pos, 3));
-    bindAttr(P.locs.aNormal, upload(M.norm, 3));
-    bindAttr(P.locs.aColor, upload(M.col, 3));
-    bindAttr(P.locs.aPlate, upload(M.plate, 1));
-    bindAttr(P.locs.aEmissive, upload(M.emis, 1));
+    bind(P.locs.aPos, M.pos, 3);
+    bind(P.locs.aNormal, M.norm, 3);
+    bind(P.locs.aColor, M.col, 3);
+    bind(P.locs.aEmissive, M.emis, 1);
     gl.drawArrays(gl.TRIANGLES, 0, M.pos.length / 3);
   };
-  gl.disable(gl.CULL_FACE);
+  drawMesh(ground, null);
   drawMesh(mesh, null);
   for (const p of plates) drawMesh(p.mesh, p);
 
-  const P = glPrograms.line;
-  for (let i = 0; i < 8; i++) gl.disableVertexAttribArray(i);
-  gl.useProgram(P.prog);
-  gl.uniformMatrix4fv(P.unis.uMVP, false, mvp);
-  bindAttr(P.locs.aPos, upload(lines.pos, 3));
-  bindAttr(P.locs.aColor, upload(lines.col, 4));
-  bindAttr(P.locs.aSize, upload(new Array(lines.pos.length / 3).fill(1), 1));
-  gl.drawArrays(gl.LINES, 0, lines.pos.length / 3);
-  bindAttr(P.locs.aPos, upload(points.pos, 3));
-  bindAttr(P.locs.aColor, upload(points.col, 4));
-  bindAttr(P.locs.aSize, upload(points.size, 1));
+  const L = use(glPrograms.line);
+  gl.depthMask(false);
+  gl.uniform2f(L.unis.uViewport, glCanvas.width, glCanvas.height);
+  bind(L.locs.aPos, lines.pos, 3);
+  bind(L.locs.aOther, lines.other, 3);
+  bind(L.locs.aColor, lines.col, 4);
+  bind(L.locs.aSide, lines.side, 1);
+  gl.drawArrays(gl.TRIANGLES, 0, lines.pos.length / 3);
+  const Pt = use(glPrograms.point);
+  bind(Pt.locs.aPos, points.pos, 3);
+  bind(Pt.locs.aColor, points.col, 4);
+  bind(Pt.locs.aSize, points.size, 1);
   gl.drawArrays(gl.POINTS, 0, points.pos.length / 3);
-  for (const buf of createdBuffers) gl.deleteBuffer(buf);
+  gl.depthMask(true);
+  for (const buf of buffers) gl.deleteBuffer(buf);
 
-  // Text overlay
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
-  for (const t of texts) {
-    const p = view.project(t.p3);
-    if (!p) continue;
-    ctx.font = `${t.bold ? '600 ' : ''}${t.size}px system-ui, sans-serif`;
-    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    ctx.fillStyle = 'rgba(0,0,0,.45)';
-    ctx.fillText(t.str, p.x + 1, p.y + 1);
-    ctx.fillStyle = t.color;
-    ctx.fillText(t.str, p.x, p.y);
-  }
+  texts.forEach(t => drawText(...t));
 }
 
 
 /* ---------------- readouts ---------------- */
+const wrap = (x, period) => ((x + period / 2) % period + period) % period - period / 2;
 const fmtClockMin = m => {
   if (!Number.isFinite(m)) return '—';
-  m = ((m % 1440) + 1440) % 1440;
-  return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(Math.floor(m % 60)).padStart(2, '0')}`;
+  m = ((Math.round(m) % 1440) + 1440) % 1440;
+  return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
 };
 const fmtHours = h => Number.isFinite(h) ? fmtClockMin(h * 60) : '—';
 const fmtSigned = (x, unit, digits = 1) =>
-  Number.isFinite(x) ? `${x >= 0 ? '+' : ''}${x.toFixed(digits)}${unit}` : '—';
-const fmtDur = m => Number.isFinite(m) ? `${Math.floor(m / 60)}h ${String(Math.round(m % 60)).padStart(2, '0')}m` : '—';
+  Number.isFinite(x) ? `${x < 0 && Number(x.toFixed(digits)) !== 0 ? '−' : '+'}${Math.abs(x).toFixed(digits)}${unit}` : '—';
+const fmtDur = m => {
+  if (!Number.isFinite(m)) return '—';
+  m = Math.round(m);
+  return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m`;
+};
+/** Reading error of the dial against apparent solar time, minutes. */
+const readingError = e => wrap(e.indicated - e.apparent, 24) * 60;
 
 let lastReadoutKey = '';
 function updateReadout(ev) {
@@ -1221,11 +1233,10 @@ function updateReadout(ev) {
   const row = (label, va, vb) => rows.push(
     `<tr><td>${label}</td><td class="a">${va}</td>${state.compare ? `<td class="b">${vb}</td>` : ''}</tr>`);
   const shadowTxt = e => e.shadowValid
-    ? `${fmtSigned(e.shadowAngle, '°')} · len ${e.shadowLen.toFixed(2)}`
-    : (e.polar === -1 ? 'polar night' : !e.above ? 'below horizon' : 'behind face');
-  row('Sun altitude (apparent, refracted)', `${a.apparentAlt.toFixed(2)}°`, b && `${b.apparentAlt.toFixed(2)}°`);
-  row('Sun altitude / azimuth',
-    `${a.alt.toFixed(1)}° / ${a.az.toFixed(1)}°`, b && `${b.alt.toFixed(1)}° / ${b.az.toFixed(1)}°`);
+    ? `${fmtSigned(e.shadowAngle, '°')} · ${(e.shadowLen / GNOMON_BASE).toFixed(2)}×`
+    : (e.polar === -1 && !e.above ? 'polar night' : !e.above ? 'below horizon' : 'behind face');
+  row('Sun altitude (refracted) / azimuth',
+    `${a.apparentAlt.toFixed(1)}° / ${a.az.toFixed(1)}°`, b && `${b.apparentAlt.toFixed(1)}° / ${b.az.toFixed(1)}°`);
   row('Declination', fmtSigned(a.decl, '°', 2), b && fmtSigned(b.decl, '°', 2));
   row('Equation of time', fmtSigned(a.eot, ' min'), b && fmtSigned(b.eot, ' min'));
   row('Apparent solar time', fmtHours(a.apparent), b && fmtHours(b.apparent));
@@ -1233,10 +1244,10 @@ function updateReadout(ev) {
   const clockRead = e => Number.isFinite(e.indicated)
     ? fmtHours(e.indicated - (4 * (dial.lon - 15 * e.tz.offset) + e.eot) / 60) : '—';
   row('Dial reads (clock, corrected)', clockRead(a), b && clockRead(b));
-  const err = e => Number.isFinite(e.indicated)
-    ? fmtSigned((e.indicated - e.apparent) * 60, ' min', 0) : '—';
-  row('Reading error vs apparent', err(a), b && err(b));
-  row('Shadow angle from noon line · length', shadowTxt(a), b && shadowTxt(b));
+  const errTxt = e => Number.isFinite(e.indicated)
+    ? fmtSigned(readingError(e), ' min', 0) : '—';
+  row('Reading error vs apparent', errTxt(a), b && errTxt(b));
+  row('Shadow angle from noon line · length (× gnomon base)', shadowTxt(a), b && shadowTxt(b));
   row('Sunrise / solar noon / sunset (clock)',
     a.polar !== 0 ? (a.polar > 0 ? 'polar day' : 'polar night')
       : `${fmtClockMin(a.sunrise)} / ${fmtClockMin(a.noon)} / ${fmtClockMin(a.sunset)}`,
@@ -1246,148 +1257,189 @@ function updateReadout(ev) {
     if (!e.dayLen || e.polar !== 0) return '—';
     const h0 = e.dayLen / 8;
     const italian = ((e.apparent + 12 - h0 / 15) % 24 + 24) % 24;
-    const babylonian = e.apparent - 12 + h0 / 15;
+    const babylonian = ((e.apparent - 12 + h0 / 15) % 24 + 24) % 24;
     return `I ${italian.toFixed(2)} · B ${babylonian.toFixed(2)}`;
   };
   row('Italian / Babylonian hour', exotic(a), b && exotic(b));
-  if (a.moon) {
-    row('Moon age / illumination',
-        `${a.moon.age.toFixed(1)} d · ${(a.moon.illum * 100).toFixed(0)}%`,
-        b && b.moon && `${b.moon.age.toFixed(1)} d · ${(b.moon.illum * 100).toFixed(0)}%`);
-    row('Moon altitude / azimuth',
-        `${a.moon.alt.toFixed(1)}° / ${a.moon.az.toFixed(1)}°`,
-        b && b.moon && `${b.moon.alt.toFixed(1)}° / ${b.moon.az.toFixed(1)}°`);
-    row('Moon-dial reading + correction = solar time',
-        `${fmtHours(a.moon.reading)} + ${a.moon.corr.toFixed(2)}h (classic ${a.moon.classic.toFixed(2)}h)`,
-        b && b.moon && `${fmtHours(b.moon.reading)} + ${b.moon.corr.toFixed(2)}h`);
-    if (a.moon.eclipseObsc > 0.005)
-      row('☀ Eclipse obscuration',
-          `${(a.moon.eclipseObsc * 100).toFixed(1)}% (magnitude ${a.moon.eclipseMag.toFixed(2)})`,
-          b && b.moon && `${(b.moon.eclipseObsc * 100).toFixed(1)}%`);
-  }
-  row('Magnetic declination (WMM2025 / IGRF-14)',
-      `${fmtSigned(effMagnetic(dial), '°', 2)}${dial.magneticAuto ? ' auto' : ' manual'}`, null);
+  const moonRow = (label, fn) => row(label, fn(a), b && fn(b));
+  moonRow('Moon age / illumination', e => `${e.moon.age.toFixed(1)} d · ${(e.moon.illum * 100).toFixed(0)}%`);
+  moonRow('Moon altitude / azimuth', e => `${e.moon.alt.toFixed(1)}° / ${e.moon.az.toFixed(1)}°`);
+  moonRow('Moon-dial reading + correction = solar time', e => {
+    if (e.moon.alt <= 0) return 'Moon below horizon';
+    // Same day count as the classic table, which runs 0-24 h over a lunation.
+    const exact = e.moon.corr + 24 * Math.round((e.moon.classic - e.moon.corr) / 24);
+    return `${fmtHours(e.moon.reading)} + ${exact.toFixed(1)}h (classic ${e.moon.classic.toFixed(1)}h)`;
+  });
+  if (eclipsed(a) || (b && eclipsed(b)))
+    moonRow('☀ Eclipse obscuration', e => eclipsed(e)
+      ? `${(e.moon.eclipseObsc * 100).toFixed(1)}% (${['', 'partial', 'total', 'annular'][e.moon.eclipseKind]}, magnitude ${e.moon.eclipseMag.toFixed(2)})` : '—');
+  row('Magnetic declination (WMM2025 / IGRF-14)', fmtSigned(modelMagnetic(dial, state.dateA), '°', 1),
+      b && fmtSigned(modelMagnetic(dial, state.dateB), '°', 1));
   row('Day length', fmtDur(a.dayLen), b && fmtDur(b.dayLen));
 
   let diff = '';
   if (state.compare && b) {
     const parts = [];
     if (a.shadowValid && b.shadowValid) {
-      parts.push(`shadow angle differs by ${Math.abs(a.shadowAngle - b.shadowAngle).toFixed(1)}°`);
-      parts.push(`shadow length ${a.shadowLen.toFixed(2)} vs ${b.shadowLen.toFixed(2)}`);
+      parts.push(`shadow angle differs by ${Math.abs(wrap(a.shadowAngle - b.shadowAngle, 360)).toFixed(1)}°`);
+      parts.push(`shadow length ${(a.shadowLen / GNOMON_BASE).toFixed(2)}× vs ${(b.shadowLen / GNOMON_BASE).toFixed(2)}×`);
     }
     parts.push(`Sun altitude differs by ${Math.abs(a.alt - b.alt).toFixed(1)}°`);
     if (Number.isFinite(a.sunrise) && Number.isFinite(b.sunrise))
       parts.push(`sunrise shifts ${fmtSigned(b.sunrise - a.sunrise, ' min', 0)}`);
     diff = `<p class="note">A → B at the same clock time: ${parts.join(' · ')}.</p>`;
   }
-  const lonCorr = 4 * (dial.lon - 15 * a.tz.offset);
+  // Offset from the clock's meridian, the short way round (UTC+14 at 157 W).
+  const lonGap = wrap(dial.lon - 15 * a.tz.offset, 360);
+  const lonCorr = 4 * lonGap;
+  const zoneTxt = e => `${escapeHtml(e.tz.abbr)}, ${fmtOffset(e.tz.offset)}`;
+
+  // At a glance: what the dial says, how wrong it is, and why.
+  const err = readingError(a), readable = Number.isFinite(a.indicated);
+  const degenerate = dial.type !== 3 && a.correctGnomon < 0.25;
+  const why = shadowProblem(a) || (degenerate
+    ? 'the plate lies parallel to Earth’s axis, so its hour lines coincide — tilt it, or try an equatorial dial'
+    : 'the shadow falls outside the painted hours');
+  const tile = (label, value, note, cls = '') =>
+    `<div class="tile ${cls}"><span>${label}</span><strong>${value}</strong><small>${note}</small></div>`;
+  const tiles = [
+    tile('Clock', fmtClockMin(Math.floor(state.clockMin)), zoneTxt(a)),
+    tile('Dial reads', fmtHours(a.indicated), readable ? 'apparent solar time' : why),
+    readable ? tile('Dial error', fmtSigned(err, ' min', Math.abs(err) < 10 ? 1 : 0),
+      Math.abs(err) < 1 ? 'well aligned' : 'misaligned — see Orientation', Math.abs(err) < 1 ? 'good' : 'bad')
+      : tile('True solar time', fmtHours(a.apparent), 'from the Sun’s position'),
+    tile('Sun', `${a.apparentAlt.toFixed(0)}° up`, `toward ${compassPoint(a.az)} (${a.az.toFixed(0)}°)`),
+    tile('Daylight', a.polar > 0 ? '24 h' : a.polar < 0 ? 'none' : fmtDur(a.dayLen),
+      a.polar !== 0 ? (a.polar > 0 ? 'polar day' : 'polar night') : `${fmtClockMin(a.sunrise)} – ${fmtClockMin(a.sunset)}`),
+  ];
   document.getElementById('readout').innerHTML = `
-    <h2>${dial.name} — ${fmtLatLon(dial)}, ${a.tz.abbr} (UTC${a.tz.offset >= 0 ? '+' : ''}${a.tz.offset})${state.compare && b && b.tz.offset !== a.tz.offset ? ` / date B: ${b.tz.abbr} (UTC${b.tz.offset >= 0 ? '+' : ''}${b.tz.offset})` : ''},
-      clock ${fmtClockMin(state.clockMin)}</h2>
-    <table><tr><th></th><th>${state.dateA} (A)</th>${state.compare ? `<th>${state.dateB} (B)</th>` : ''}</tr>
-    ${rows.join('')}</table>
+    <h2>${escapeHtml(dial.name)} <small>${fmtLatLon(dial)} · ${zoneTxt(a)}${b && b.tz.offset !== a.tz.offset ? ` · date B: ${zoneTxt(b)}` : ''}</small></h2>
+    <div class="tiles">${tiles.join('')}</div>
     ${diff}
-    <p class="note">Why the dial disagrees with the clock: longitude correction
-      ${fmtSigned(lonCorr, ' min', 0)} (you are ${Math.abs(dial.lon - 15 * a.tz.offset).toFixed(1)}°
-      ${dial.lon >= 15 * a.tz.offset ? 'east' : 'west'} of the UTC${a.tz.offset >= 0 ? '+' : ''}${a.tz.offset}
-      meridian) + equation of time ${fmtSigned(a.eot, ' min')} on date A
-      = apparent solar time runs ${fmtSigned(lonCorr + a.eot, ' min', 0)} vs the clock.
-      Gnomon angle ${a.gnomonAngle.toFixed(1)}° (correct for this dial: ${a.correctGnomon.toFixed(1)}°).</p>`;
+    <p class="note">Why a dial disagrees with the clock: longitude correction
+      ${fmtSigned(lonCorr, ' min', 0)} (you are ${Math.abs(lonGap).toFixed(1)}°
+      ${lonGap >= 0 ? 'east' : 'west'} of the ${fmtOffset(a.tz.offset)} meridian)
+      and equation of time ${fmtSigned(a.eot, ' min')} on date A, so
+      apparent solar time runs ${fmtSigned(lonCorr + a.eot, ' min', 0)} against the clock.
+      ${dial.type === 3 ? '' : `Style angle ${a.gnomonAngle.toFixed(1)}° (correct for this dial: ${a.correctGnomon.toFixed(1)}°).`}</p>
+    <div class="table-scroll"><table><tr><th></th><th>${state.dateA} (A)</th>${state.compare ? `<th>${state.dateB} (B)</th>` : ''}</tr>
+    ${rows.join('')}</table></div>`;
 }
-
-
+const compassPoint = az => ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'][Math.round(az / 45) % 8];
 
 /* ---------------- year chart ---------------- */
-let chartKey = '';
+let chartKey = '', chartHover = null, chartData = null;
+const CHART_PAD = { l: 58, r: 16, t: 34, b: 28 };
+/** Round tick step for a value range; clock-like metrics get clock-like steps. */
+function tickStep(span, clocky) {
+  const steps = clocky ? [1 / 60, 2 / 60, 5 / 60, 10 / 60, 0.25, 0.5, 1, 2, 3, 6]
+    : [1, 2, 5].flatMap(k => [0.1, 1, 10, 100].map(p => k * p)).sort((p, q) => p - q);
+  return steps.find(x => span / x <= 6) || steps[steps.length - 1];
+}
+const yearDays = y => (Date.UTC(y + 1, 0, 1) - Date.UTC(y, 0, 1)) / 86400000;
+
 function drawChart() {
-  const canvasEl = $('chart');
-  if (!canvasEl || !canvasEl.getContext || !wasm) return;
+  const el = $('chart');
+  if (!el || !el.getContext || !wasm) return;
   const dial = selected();
-  const metric = state.chartMetric || 'eot';
+  const metric = state.chartMetric;
   const year = Number(state.dateA.slice(0, 4));
-  const key = [metric, year, dial.id, dial.lat, dial.lon, dial.type, dial.azimuth,
-    dial.wall, dial.tilt, effMagnetic(dial).toFixed(3), dial.gnomonLock, dial.gnomonAngle,
-    dial.planeAz, dial.planeTilt, dial.zone, dial.tz,
-    metric === 'error' ? Math.floor(state.clockMin / 5) : 0,
-    state.dateA, state.compare ? state.dateB : ''].join('|');
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const W = el.clientWidth || 920, H = 260;
+  const dataKey = [metric, JSON.stringify(dial), year,
+    metric === 'error' ? Math.floor(state.clockMin / 5) : 0].join('|');
+  const key = [dataKey, state.dateA, state.compare ? state.dateB : '', chartHover, W, dpr].join('|');
   if (key === chartKey) return;
   chartKey = key;
-  const g = canvasEl.getContext('2d');
-  const W = canvasEl.width, H = canvasEl.height;
-  const padL = 64, padR = 16, padT = 26, padB = 34;
+  if (!chartData || chartData.key !== dataKey) {
+    const pts = [];
+    for (let doy = 0; doy < yearDays(year); doy++) {
+      const iso = new Date(Date.UTC(year, 0, 1 + doy)).toISOString().slice(0, 10);
+      const e = evaluate(dial, iso, metric === 'error' ? state.clockMin : 720, false);
+      pts.push({ eot: e.eot, daylen: e.dayLen / 60, decl: e.decl, noon: e.noon / 60, error: readingError(e) }[metric]);
+    }
+    chartData = { key: dataKey, pts };
+  }
+  const { pts } = chartData, n = pts.length;
+  const { l, r, t, b } = CHART_PAD;
+  const g = el.getContext('2d');
+  sizeCanvas(el, W, H, dpr);
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
   g.fillStyle = '#101c2b'; g.fillRect(0, 0, W, H);
-
-  const pts = [];
-  for (let doy = 0; doy < 365; doy++) {
-    const date = new Date(Date.UTC(year, 0, 1 + doy));
-    const iso = date.toISOString().slice(0, 10);
-    const e = evaluate(dial, iso, state.clockMin);
-    let v = NaN;
-    if (metric === 'eot') v = e.eot;
-    else if (metric === 'daylen') v = e.dayLen / 60;
-    else if (metric === 'decl') v = e.decl;
-    else if (metric === 'noon') v = e.noon / 60;
-    else if (metric === 'error' && Number.isFinite(e.indicated))
-      v = ((e.indicated - e.apparent + 36) % 24 - 12) * 60;
-    pts.push([doy, v]);
+  g.font = '12px system-ui, sans-serif';
+  g.fillStyle = '#cfe0ef'; g.textAlign = 'left';
+  g.fillText(`${dial.name} · ${year}`, l, 16);
+  const vals = pts.filter(Number.isFinite);
+  if (!vals.length) {
+    g.fillStyle = '#9fb4c8'; g.textAlign = 'center';
+    g.fillText('The dial shows no readable shadow at this clock time on any day of the year.', W / 2, H / 2);
+    return;
   }
-  const vals = pts.map(p => p[1]).filter(Number.isFinite);
-  if (!vals.length) return;
   let lo = Math.min(...vals), hi = Math.max(...vals);
-  if (metric === 'eot' || metric === 'error' || metric === 'decl') {
-    lo = Math.min(lo, 0); hi = Math.max(hi, 0);
-  }
-  const span = (hi - lo) || 1;
-  lo -= span * 0.08; hi += span * 0.08;
-  const X = doy => padL + doy / 364 * (W - padL - padR);
-  const Y = v => padT + (hi - v) / (hi - lo) * (H - padT - padB);
-  const fmtV = v => metric === 'noon' ? fmtClockMin(v * 60) : v.toFixed(1);
+  if (metric !== 'daylen' && metric !== 'noon') { lo = Math.min(lo, 0); hi = Math.max(hi, 0); }
+  // Never zoom into rounding noise (a perfect dial's error is a flat line).
+  const minSpan = { eot: 1, daylen: 1, noon: 0.25, decl: 1, error: 4 }[metric];
+  if (hi - lo < minSpan) { const mid = (hi + lo) / 2; lo = mid - minSpan / 2; hi = mid + minSpan / 2; }
+  const pad = (hi - lo) * 0.07;
+  lo -= pad; hi += pad;
+  const X = doy => l + doy / (n - 1) * (W - l - r);
+  const Y = v => t + (hi - v) / (hi - lo) * (H - t - b);
+  const clocky = metric === 'noon' || metric === 'daylen';
+  const step = tickStep(hi - lo, clocky);
+  const unit = { eot: ' min', error: ' min', decl: '°' }[metric];
+  const show = (v, digits) => metric === 'noon' ? fmtClockMin(v * 60) : metric === 'daylen' ? fmtDur(v * 60)
+    : fmtSigned(v, unit, digits);
 
-  g.strokeStyle = 'rgba(255,255,255,.16)'; g.lineWidth = 1;
-  g.fillStyle = '#9fb4c8'; g.font = '12px sans-serif'; g.textAlign = 'right';
-  for (let i = 0; i <= 4; i++) {
-    const v = lo + (hi - lo) * i / 4;
-    g.beginPath(); g.moveTo(padL, Y(v)); g.lineTo(W - padR, Y(v)); g.stroke();
-    g.fillText(fmtV(v), padL - 6, Y(v) + 4);
-  }
-  if (lo < 0 && hi > 0) {
-    g.strokeStyle = 'rgba(255,255,255,.4)';
-    g.beginPath(); g.moveTo(padL, Y(0)); g.lineTo(W - padR, Y(0)); g.stroke();
+  g.lineWidth = 1; g.textAlign = 'right';
+  for (let k = Math.ceil(lo / step); k * step <= hi; k++) {
+    const v = k * step;
+    g.strokeStyle = k === 0 && !clocky ? 'rgba(255,255,255,.45)' : 'rgba(255,255,255,.12)';
+    g.beginPath(); g.moveTo(l, Y(v)); g.lineTo(W - r, Y(v)); g.stroke();
+    g.fillStyle = '#9fb4c8';
+    g.fillText(metric === 'noon' ? fmtClockMin(v * 60) : metric === 'daylen' ? (step < 1 ? fmtDur(v * 60) : `${v} h`)
+      : `${v < 0 ? '−' : ''}${Math.abs(v).toFixed(step < 1 ? 1 : 0)}${metric === 'decl' ? '°' : ''}`, l - 6, Y(v) + 4);
   }
   g.textAlign = 'center';
-  const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-  for (let m = 0; m < 12; m++) {
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  months.forEach((name, m) => {
     const doy = (Date.UTC(year, m, 15) - Date.UTC(year, 0, 1)) / 86400000;
-    g.fillText(months[m], X(doy), H - 12);
-  }
+    g.fillText(W < 480 ? name[0] : name, X(doy), H - 9);
+  });
   g.strokeStyle = '#e8a33d'; g.lineWidth = 2; g.beginPath();
-  let started = false;
-  for (const [doy, v] of pts) {
-    if (!Number.isFinite(v)) { started = false; continue; }
-    if (!started) { g.moveTo(X(doy), Y(v)); started = true; }
-    else g.lineTo(X(doy), Y(v));
-  }
+  let prev = NaN;
+  pts.forEach((v, doy) => {
+    // Break at gaps and at the DST jump in solar noon.
+    const joined = Number.isFinite(prev) && !(metric === 'noon' && Math.abs(v - prev) > 0.3);
+    if (Number.isFinite(v)) { if (joined) g.lineTo(X(doy), Y(v)); else g.moveTo(X(doy), Y(v)); }
+    prev = v;
+  });
   g.stroke();
-  // Date A / B markers
-  const marker = (iso, color, label) => {
-    const d = new Date(iso + 'T00:00:00Z');
-    if (d.getUTCFullYear() !== year) return;
-    const doy = (d - Date.UTC(year, 0, 1)) / 86400000;
-    const v = pts[Math.min(364, Math.max(0, Math.round(doy)))][1];
-    g.strokeStyle = color; g.lineWidth = 1;
-    g.beginPath(); g.moveTo(X(doy), padT); g.lineTo(X(doy), H - padB); g.stroke();
-    if (Number.isFinite(v)) {
-      g.fillStyle = color;
-      g.beginPath(); g.arc(X(doy), Y(v), 4, 0, 2 * Math.PI); g.fill();
-      g.textAlign = 'center';
-      g.fillText(`${label} ${fmtV(v)}`, X(doy), padT - 8);
-    }
+  const marker = (doy, color, label) => {
+    const v = pts[doy];
+    g.strokeStyle = color; g.lineWidth = 1; g.globalAlpha = 0.7;
+    g.beginPath(); g.moveTo(X(doy), t - 4); g.lineTo(X(doy), H - b); g.stroke();
+    g.globalAlpha = 1;
+    g.fillStyle = color;
+    if (Number.isFinite(v)) { g.beginPath(); g.arc(X(doy), Y(v), 4, 0, 2 * Math.PI); g.fill(); }
+    g.textAlign = X(doy) > W - 90 ? 'right' : X(doy) < l + 60 ? 'left' : 'center';
+    g.fillText(`${label} ${Number.isFinite(v) ? show(v, 1) : '—'}`, X(doy), t - 8);
   };
-  marker(state.dateA, '#ffd98a', 'A');
-  if (state.compare) marker(state.dateB, '#7fd4e8', 'B');
-  g.fillStyle = '#cfe0ef'; g.textAlign = 'left'; g.font = '13px sans-serif';
-  g.fillText(`${dial.name} · ${year}`, padL, padT - 8);
+  const doyOf = iso => (Date.parse(iso + 'T00:00:00Z') - Date.UTC(year, 0, 1)) / 86400000;
+  if (chartHover !== null && chartHover < n) {
+    const d = new Date(Date.UTC(year, 0, 1 + chartHover));
+    marker(chartHover, '#ffffff', `${d.getUTCDate()} ${months[d.getUTCMonth()]}:`);
+  } else {
+    marker(doyOf(state.dateA), '#ffd98a', 'A');
+    const db = doyOf(state.dateB);
+    if (state.compare && db >= 0 && db < n) marker(db, '#7fd4e8', 'B');
+  }
+}
+/** Day of year under a pointer position on the chart. */
+function chartDay(e) {
+  const rect = $('chart').getBoundingClientRect();
+  const n = yearDays(Number(state.dateA.slice(0, 4)));
+  const f = (e.clientX - rect.left - CHART_PAD.l) / (rect.width - CHART_PAD.l - CHART_PAD.r);
+  return Math.round(clamp(f, 0, 1) * (n - 1));
 }
 
 
@@ -1410,7 +1462,7 @@ function liveTick() {
   }
   $('date-a').value = state.dateA;
   $('clock').value = Math.floor(state.clockMin);
-  $('clock-label').textContent = fmtClockMin(state.clockMin) + ' live';
+  $('clock-label').textContent = fmtClockMin(Math.floor(state.clockMin)) + ' live';
   render();
 }
 function setLive(on) {
@@ -1419,11 +1471,12 @@ function setLive(on) {
   if (btn) {
     btn.classList.toggle('live-on', on);
     btn.textContent = on ? '● Live (on)' : '● Live';
+    if (!on) $('clock-label').textContent = fmtClockMin(Math.floor(state.clockMin));
   }
   clearInterval(liveTimer);
   liveTimer = null;
   if (on) {
-    if (state.playing) togglePlay(state.playing, $('play-day'));
+    stopPlay();
     liveTick();
     liveTimer = setInterval(liveTick, 1000);
   }
@@ -1445,11 +1498,11 @@ const CONTINENTS = [
   [[-45,60],[-42,65],[-50,70],[-55,72],[-58,76],[-50,80],[-35,82],[-22,76],[-20,70],[-32,68],[-40,63]],
 ];
 let lastMapKey = '';
-function drawMap() {
+function drawMap(sunEval) {
   const map = $('map');
   if (!map || !map.getContext) return;
   const d = selected();
-  const key = `${d.lat}|${d.lon}|${d.id}`;
+  const key = [d.lat, d.lon, d.id, state.dateA, Math.floor(state.clockMin / 4), sunEval.tz.offset].join('|');
   if (key === lastMapKey) return;
   lastMapKey = key;
   const g = map.getContext('2d');
@@ -1463,6 +1516,21 @@ function drawMap() {
     poly.forEach(([lon, lat], i) => i ? g.lineTo(X(lon), Y(lat)) : g.moveTo(X(lon), Y(lat)));
     g.closePath(); g.fill();
   }
+  // Night side at date A: the Sun stands overhead at (decl, subLon).
+  const subLon = wrap(d.lon - sunEval.hourAngle, 360);
+  const decl = Math.abs(sunEval.decl) < 0.05 ? 0.05 : sunEval.decl;
+  const nightPole = decl > 0 ? H : 0;
+  g.fillStyle = 'rgba(4,8,20,.52)';
+  g.beginPath(); g.moveTo(0, nightPole);
+  for (let lon = -180; lon <= 180; lon += 2) {
+    const lat = Math.atan(-Math.cos((lon - subLon) * Math.PI / 180) / Math.tan(decl * Math.PI / 180));
+    g.lineTo(X(lon), Y(lat * 180 / Math.PI));
+  }
+  g.lineTo(W, nightPole); g.closePath(); g.fill();
+  g.fillStyle = 'rgba(255,214,110,.3)';
+  g.beginPath(); g.arc(X(subLon), Y(decl), 11, 0, 2 * Math.PI); g.fill();
+  g.fillStyle = '#ffd66e';
+  g.beginPath(); g.arc(X(subLon), Y(decl), 5.5, 0, 2 * Math.PI); g.fill();
   g.strokeStyle = 'rgba(255,255,255,.14)'; g.lineWidth = 1;
   for (let lon = -150; lon <= 150; lon += 30) {
     g.beginPath(); g.moveTo(X(lon), 0); g.lineTo(X(lon), H); g.stroke();
@@ -1488,29 +1556,78 @@ function drawMap() {
 
 function encodeState() {
   const payload = {
-    v: 1, dials: state.dials, selectedId: state.selectedId,
+    // Zone ids can shift when the tz data is regenerated, so names go along.
+    v: 2, dials: state.dials.map(d => ({ ...d, zoneName: wasm && d.zone >= 0 ? zoneName(d.zone) : undefined })), selectedId: state.selectedId,
     dateA: state.dateA, dateB: state.dateB, compare: state.compare,
     clockMin: Math.floor(state.clockMin), show: state.show,
     clockBasis: state.clockBasis, penumbra: state.penumbra, cam: state.cam,
+    focus: state.focus, chartMetric: state.chartMetric,
   };
   return btoa(unescape(encodeURIComponent(JSON.stringify(payload))))
     .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+/** Share links are untrusted input: rebuild every field with a known type and
+ *  range instead of adopting whatever the payload carries. */
+const finite = (x, lo, hi, fallback) =>
+  typeof x === 'number' && Number.isFinite(x) ? clamp(x, lo, hi) : fallback;
+const isoDate = (x, fallback) =>
+  typeof x === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(x) && Number.isFinite(Date.parse(x)) ? x : fallback;
+function cleanDial(raw, id) {
+  raw = raw && typeof raw === 'object' ? raw : {};
+  const lat = finite(raw.lat, -90, 90, 0);
+  const dial = {
+    id, name: String(raw.name ?? 'Dial').slice(0, 60), lat, lon: finite(raw.lon, -180, 180, 0),
+    tz: finite(raw.tz, -12, 14, 0), zone: Math.trunc(finite(raw.zone, -1, 9999, -1)),
+    type: Math.trunc(finite(raw.type, 0, 4, 0)), azimuth: finite(raw.azimuth, -180, 180, 0),
+    wall: finite(raw.wall, -180, 180, 0), tilt: finite(raw.tilt, -45, 45, 0),
+    magnetic: finite(raw.magnetic, -30, 30, 0), magneticAuto: !!raw.magneticAuto,
+    planeAz: finite(raw.planeAz, 0, 360, 180), planeTilt: finite(raw.planeTilt, 0, 90, 45),
+    gnomonLock: raw.gnomonLock !== false, gnomonAngle: finite(raw.gnomonAngle, 0, 90, Math.abs(lat)),
+  };
+  if (typeof raw.zoneName === 'string') pendingZones.set(id, raw.zoneName);
+  return dial;
+}
+const pendingZones = new Map(); // dial id -> zone name, until the core is up
+function resolveZones() {
+  if (!wasm) return;
+  const count = wasm.sundial_zone_count();
+  for (const d of state.dials) {
+    const name = pendingZones.get(d.id);
+    if (name !== undefined && (d.zone < 0 || d.zone >= count || zoneName(d.zone) !== name))
+      d.zone = Array.from({ length: count }, (_, i) => i).find(i => zoneName(i) === name) ?? -1;
+    if (d.zone >= count) d.zone = -1;
+  }
+  pendingZones.clear();
 }
 function decodeState(code) {
   const json = decodeURIComponent(escape(atob(code.replace(/-/g, '+').replace(/_/g, '/'))));
   const payload = JSON.parse(json);
   if (!payload || !Array.isArray(payload.dials) || !payload.dials.length) return false;
-  state.dials = payload.dials.slice(0, 6);
-  state.selectedId = payload.selectedId;
-  state.dateA = payload.dateA || state.dateA;
-  state.dateB = payload.dateB || state.dateB;
+  pendingZones.clear();
+  const ids = new Set();
+  state.dials = payload.dials.slice(0, 6).map((raw, i) => {
+    let id = Math.trunc(finite(raw?.id, 1, 1e9, i + 1));
+    while (ids.has(id)) id++;
+    ids.add(id);
+    return cleanDial(raw, id);
+  });
+  nextId = Math.max(...ids) + 1;
+  state.selectedId = ids.has(payload.selectedId) ? payload.selectedId : state.dials[0].id;
+  state.dateA = isoDate(payload.dateA, state.dateA);
+  state.dateB = isoDate(payload.dateB, state.dateB);
   state.compare = !!payload.compare;
-  state.clockMin = payload.clockMin ?? 720;
-  Object.assign(state.show, payload.show || {});
-  state.clockBasis = payload.clockBasis || 'std';
-  state.penumbra = payload.penumbra || 1;
-  if (payload.cam) state.cam = payload.cam;
-  nextId = Math.max(...state.dials.map(d => d.id || 0)) + 1;
+  state.clockMin = finite(payload.clockMin, 0, 1439, 720);
+  for (const key of Object.keys(state.show))
+    if (typeof payload.show?.[key] === 'boolean') state.show[key] = payload.show[key];
+  state.clockBasis = payload.clockBasis === 'dst' ? 'dst' : 'std';
+  state.penumbra = finite(payload.penumbra, 1, 20, 1);
+  state.chartMetric = ['eot', 'daylen', 'error', 'noon', 'decl'].includes(payload.chartMetric)
+    ? payload.chartMetric : 'eot';
+  state.focus = !!payload.focus;
+  const cam = payload.cam || {}, home = homeCam();
+  state.cam = { yaw: finite(cam.yaw, -1e6, 1e6, home.yaw), pitch: finite(cam.pitch, 4, 88, home.pitch),
+    dist: finite(cam.dist, 4, 45, home.dist) };
+  resolveZones();
   return true;
 }
 function restoreFromHash() {
@@ -1528,9 +1645,6 @@ function fillPresetSelect(sel, includeCustom) {
   sel.innerHTML = PRESETS.map((p, i) => `<option value="${i}">${p.name}</option>`).join('')
     + (includeCustom ? '<option value="-1">Custom coordinates</option>' : '');
 }
-$('f-zone').innerHTML =
-  ZONES.map((z, i) => `<option value="${i}">${z[0]}</option>`).join('') +
-  '<option value="-1">Manual UTC offset</option>';
 fillPresetSelect($('add-preset'), false);
 fillPresetSelect($('f-preset'), true);
 
@@ -1540,7 +1654,7 @@ function renderDialList() {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'dial-chip' + (d.id === state.selectedId ? ' selected' : '');
-    btn.innerHTML = `<span class="dot" style="background:${PALETTE[i % PALETTE.length]}"></span>${d.name}`;
+    btn.innerHTML = `<span class="dot" style="background:${PALETTE[i % PALETTE.length]}"></span>${escapeHtml(d.name)}`;
     btn.onclick = () => { state.selectedId = d.id; syncControls(); renderDialList(); render(); };
     $('dial-list').appendChild(btn);
   });
@@ -1555,6 +1669,7 @@ function syncControls() {
   $('f-azimuth').value = d.azimuth; $('f-wall').value = d.wall;
   $('f-plane-az').value = d.planeAz ?? 180; $('f-plane-tilt').value = d.planeTilt ?? 45;
   $('f-tilt').value = d.tilt; $('f-magnetic').value = d.magnetic;
+  $('f-magnetic-auto').checked = !!d.magneticAuto;
   $('f-gnomon-lock').checked = d.gnomonLock;
   $('f-gnomon').value = d.gnomonAngle;
   const presetIdx = PRESETS.findIndex(p => p.name === d.name && p.lat === d.lat && p.lon === d.lon);
@@ -1565,18 +1680,23 @@ function syncOutputs(ev) {
   $('o-azimuth').textContent = fmtSigned(d.azimuth, '°');
   $('o-wall').textContent = d.type === 1 ? fmtSigned(d.wall, '°') + (Math.abs(d.wall) === 180 ? ' (north wall)' : '') : '—';
   $('o-tilt').textContent = fmtSigned(d.tilt, '°');
-  $('o-magnetic').textContent = fmtSigned(d.magnetic, '°');
+  $('o-magnetic').textContent = fmtSigned(effMagnetic(d, state.dateA), '°');
+  $('f-magnetic').disabled = !!d.magneticAuto;
+  $('magnetic-model').textContent = `(${fmtSigned(modelMagnetic(d, state.dateA), '°')} here)`;
   $('o-gnomon').textContent = d.gnomonLock ? 'locked' : `${d.gnomonAngle.toFixed(1)}°`;
   $('o-penumbra').textContent = `${state.penumbra.toFixed(1)}×`;
   $('f-tz').disabled = (d.zone ?? -1) >= 0;
+  if (d.zone >= 0) $('f-tz').value = ev.a.tz.offset; // show the offset in force
   if (ev) {
-    const bTxt = state.compare && ev.b
-      ? ` · date B: ${ev.b.tz.abbr} (UTC${ev.b.tz.offset >= 0 ? '+' : ''}${ev.b.tz.offset})` : '';
-    $('tz-effective').textContent =
-      `Effective offset — date A: ${ev.a.tz.abbr} (UTC${ev.a.tz.offset >= 0 ? '+' : ''}${ev.a.tz.offset})${bTxt}`;
+    const name = e => `${e.tz.abbr} (${fmtOffset(e.tz.offset)})`;
+    $('tz-effective').textContent = ev.b && ev.b.tz.offset !== ev.a.tz.offset
+      ? `In force: ${name(ev.a)} on date A, ${name(ev.b)} on date B` : `In force: ${name(ev.a)}`;
   }
-  $('f-wall').disabled = d.type !== 1;
-  $('f-plane-az').disabled = $('f-plane-tilt').disabled = d.type !== 4;
+  // Controls that do not apply to this dial type are out of the way.
+  $('row-wall').hidden = d.type !== 1;
+  $('row-plane').hidden = d.type !== 4;
+  $('row-gnomon').hidden = d.type === 3;
+  $('view-focus').textContent = state.focus ? 'Whole bench' : 'Focus dial';
   $('o-plane-az').textContent = d.type === 4 ? `${(d.planeAz ?? 180).toFixed(0)}°` : '—';
   $('o-plane-tilt').textContent = d.type === 4 ? `${(d.planeTilt ?? 45).toFixed(0)}°` : '—';
   $('f-gnomon').disabled = d.gnomonLock;
@@ -1586,14 +1706,20 @@ function syncOutputs(ev) {
 function bind() {
   const d = () => selected();
   const on = (id, ev, fn) => $(id).addEventListener(ev, e => { fn(e); render(); });
-  on('date-a', 'change', e => { setLive(false); state.dateA = e.target.value || state.dateA; });
-  on('date-b', 'change', e => state.dateB = e.target.value || state.dateB);
+  on('date-a', 'change', e => { setLive(false); stopPlay(); state.dateA = isoDate(e.target.value, state.dateA); });
+  on('date-b', 'change', e => state.dateB = isoDate(e.target.value, state.dateB));
   on('compare', 'change', e => state.compare = e.target.checked);
   on('clock', 'input', e => {
     setLive(false);
+    if (state.playing === 'day') stopPlay();
     state.clockMin = Number(e.target.value);
     $('clock-label').textContent = fmtClockMin(state.clockMin);
   });
+  $('clock').addEventListener('keydown', e => { if (e.key === 'PageUp' || e.key === 'PageDown') {
+    e.preventDefault(); // an hour at a time
+    e.target.value = Number(e.target.value) + (e.key === 'PageUp' ? 60 : -60);
+    e.target.dispatchEvent(new Event('input'));
+  } });
   on('f-name', 'input', e => { d().name = e.target.value; renderDialList(); });
   on('f-preset', 'change', e => {
     const p = PRESETS[Number(e.target.value)];
@@ -1602,15 +1728,29 @@ function bind() {
     syncControls(); renderDialList();
   });
   const num = (id, key, lo, hi) => on(id, 'input', e => {
-    const v = Number(e.target.value);
+    const v = parseFloat(e.target.value); // NaN while the field is empty
     if (Number.isFinite(v)) d()[key] = Math.max(lo, Math.min(hi, v));
   });
   num('f-lat', 'lat', -90, 90); num('f-lon', 'lon', -180, 180); num('f-tz', 'tz', -12, 14);
-  on('f-type', 'change', e => d().type = Number(e.target.value));
+  on('f-type', 'change', e => {
+    const dial = d();
+    dial.type = Number(e.target.value);
+    // Start from an orientation the Sun can reach, unless one was chosen.
+    const south = dial.lat < 0;
+    if (dial.type === 1 && dial.wall === 0 && south) dial.wall = 180;
+    if (dial.type === 4 && dial.planeAz === 180 && dial.planeTilt === 45) {
+      dial.planeAz = south ? 0 : 180;
+      // A plate tilted by the latitude contains the style; stay clear of that.
+      if (Math.abs(Math.abs(dial.lat) - 45) < 15) dial.planeTilt = 20;
+    }
+    syncControls();
+    if (state.focus) focusSelected();
+  });
   on('f-zone', 'change', e => d().zone = Number(e.target.value));
   num('f-azimuth', 'azimuth', -180, 180); num('f-wall', 'wall', -180, 180);
   num('f-plane-az', 'planeAz', 0, 360); num('f-plane-tilt', 'planeTilt', 0, 90);
   num('f-tilt', 'tilt', -45, 45); num('f-magnetic', 'magnetic', -30, 30);
+  on('f-magnetic-auto', 'change', e => d().magneticAuto = e.target.checked);
   on('f-gnomon-lock', 'change', e => {
     d().gnomonLock = e.target.checked;
     if (!d().gnomonLock) { /* start override from the correct angle */
@@ -1621,29 +1761,38 @@ function bind() {
   });
   num('f-gnomon', 'gnomonAngle', 0, 90);
   on('align', 'click', () => {
-    Object.assign(d(), { azimuth: 0, tilt: 0, magnetic: 0, gnomonLock: true });
+    Object.assign(d(), { azimuth: 0, tilt: 0, magnetic: 0, magneticAuto: false, gnomonLock: true });
     syncControls();
   });
   on('add-dial', 'click', () => {
     if (state.dials.length >= 6) return;
     const dial = makeDial(PRESETS[Number($('add-preset').value)]);
     state.dials.push(dial); state.selectedId = dial.id;
+    state.focus = false; state.cam.dist = fitDistance(state.dials.length);
     syncControls(); renderDialList();
   });
   on('remove-dial', 'click', () => {
     if (state.dials.length <= 1) return;
     state.dials = state.dials.filter(x => x.id !== state.selectedId);
     state.selectedId = state.dials[0].id;
+    state.focus = false; state.cam.dist = fitDistance(state.dials.length);
     syncControls(); renderDialList();
   });
-  for (const [id, key] of [['show-sunpath', 'sunpath'], ['show-analemma', 'analemma'],
-                           ['show-numerals', 'numerals'], ['show-compass', 'compass'],
-                           ['show-labels', 'labels'], ['show-webgl', 'webgl'], ['show-clockcurves', 'clockcurves'], ['show-exotic', 'exotic'], ['show-moon', 'moon']])
-    on(id, 'change', e => state.show[key] = e.target.checked);
+  for (const key of Object.keys(state.show))
+    on(`show-${key}`, 'change', e => state.show[key] = e.target.checked);
 
   on('f-penumbra', 'input', e => state.penumbra = Number(e.target.value));
   on('clock-basis', 'change', e => state.clockBasis = e.target.value);
   on('chart-metric', 'change', e => state.chartMetric = e.target.value);
+  $('chart').addEventListener('pointermove', e => { chartHover = chartDay(e); drawChart(); });
+  $('chart').addEventListener('pointerleave', () => { chartHover = null; drawChart(); });
+  $('chart').addEventListener('click', e => {
+    setLive(false); stopPlay();
+    const year = Number(state.dateA.slice(0, 4));
+    state.dateA = new Date(Date.UTC(year, 0, 1 + chartDay(e))).toISOString().slice(0, 10);
+    $('date-a').value = state.dateA;
+    render();
+  });
   $('download-svg').onclick = () => {
     const d = selected();
     const size = clamp(Number($('f-svg-size').value) || 200, 60, 600);
@@ -1651,45 +1800,49 @@ function bind() {
       $('svg-roman').checked ? 1 : 0, $('svg-zodiac').checked ? 1 : 0,
       $('svg-clock').checked ? clockCurveTz(d) : NaN, d.planeAz ?? 180, d.planeTilt ?? 45,
       $('svg-exotic').checked ? 1 : 0);
-    if (!len) return;
+    if (!len) { $('svg-status').textContent = 'The plate is too detailed to generate; turn off some curves.'; return; }
+    $('svg-status').textContent = '';
     const bytes = new Uint8Array(wasm.memory.buffer, wasm.sundial_svg_ptr(), len);
     let svg = new TextDecoder().decode(bytes.slice());
-    const title = `${d.name} — ${['horizontal', 'vertical', 'equatorial', 'analemmatic', 'inclining'][d.type]} dial`
-      .replace(/&/g, '&amp;').replace(/</g, '&lt;');
-    svg = svg.replace('{{TITLE}}', title);
+    const title = escapeHtml(`${d.name} — ${['horizontal', 'vertical', 'equatorial', 'analemmatic', 'inclining'][d.type]} dial`);
+    svg = svg.replace('{{TITLE}}', () => title); // a function: names may contain $&
     const blob = new Blob([svg], { type: 'image/svg+xml' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `sundial-${d.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${size}mm.svg`;
+    a.download = `sundial-${d.name.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-')}-${size}mm.svg`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 5000);
   };
   $('live').onclick = () => setLive(!state.live);
   $('eclipse-2027').onclick = () => {
-    // 2 Aug 2027 total solar eclipse: ~86% partial in Madrid, totality in
+    // 2 Aug 2027 total solar eclipse: 86% partial in Madrid, totality in
     // Tarifa (4m 38s). Maximum around 10:48 CEST.
-    setLive(false);
+    setLive(false); stopPlay();
     state.dials = [makeDial(PRESETS[1]), makeDial(PRESETS[2])]; // Madrid, Tarifa
-    state.dials.forEach(d => d.magneticAuto = true);
     state.selectedId = state.dials[1].id; // Tarifa: totality
+    state.focus = false; state.cam = homeCam();
     state.dateA = '2027-08-02';
     state.dateB = '2027-08-02';
     state.compare = false;
     state.clockMin = 10 * 60 + 48;
-    state.penumbra = 3;
-    syncTourControls();
+    state.penumbra = 1;
+    syncAll();
     render();
   };
   $('next-eclipse').onclick = () => {
     const dial = selected();
     const tz = tzFor(dial, state.dateA, state.clockMin);
-    const jd = wasm.sundial_next_eclipse(jdUtc(state.dateA, state.clockMin, tz.offset), dial.lat, dial.lon);
+    setLive(false); stopPlay();
+    // Already looking at one? Then look past it.
+    const here = evaluate(dial, state.dateA, state.clockMin).moon.eclipseObsc > 0;
+    const jd = wasm.sundial_next_eclipse(
+      jdUtc(state.dateA, state.clockMin, tz.offset) + (here ? 0.3 : 0), dial.lat, dial.lon);
     const btn = $('next-eclipse');
-    if (!Number.isFinite(jd)) { btn.textContent = 'No eclipse in 4 years'; return; }
-    const obsc = new Float64Array(wasm.memory.buffer, wasm.sundial_buffer_ptr(), 160)[152];
+    if (!Number.isFinite(jd)) { btn.textContent = 'No eclipse in 10 years'; return; }
+    const obsc = new Float64Array(wasm.memory.buffer, wasm.sundial_buffer_ptr(), 160)[F.eclipseObsc];
     const utc = new Date((jd - 2440587.5) * 86400000);
     const offset = tzFor(dial, utc.toISOString().slice(0, 10), 720).offset;
-    const local = new Date(utc.getTime() + offset * 3600000);
+    const local = new Date(Math.round((utc.getTime() + offset * 3600000) / 60000) * 60000);
     state.dateA = local.toISOString().slice(0, 10);
     state.clockMin = local.getUTCHours() * 60 + local.getUTCMinutes();
     $('date-a').value = state.dateA;
@@ -1708,6 +1861,10 @@ function bind() {
       d.lat = Math.round(pos.coords.latitude * 10000) / 10000;
       d.lon = Math.round(pos.coords.longitude * 10000) / 10000;
       d.name = 'My location';
+      const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      const id = Array.from({ length: wasm.sundial_zone_count() }, (_, i) => i).find(i => zoneName(i) === zone);
+      if (id !== undefined) d.zone = id;
+      else { d.zone = -1; d.tz = -new Date().getTimezoneOffset() / 60; }
       status.textContent = `${fmtLatLon(d)} (±${Math.round(pos.coords.accuracy)} m)`;
       lastMapKey = '';
       syncControls(); renderDialList(); render();
@@ -1751,67 +1908,114 @@ function bind() {
     const d = selected();
     d.lon = Math.round((x * 360 - 180) * 100) / 100;
     d.lat = Math.round(clamp(90 - y * 180, -85, 85) * 100) / 100;
-    lastMapKey = '';
-    syncControls(); render();
+    // The old place's timezone and name no longer apply. Zone borders are not
+    // in the core, so fall back to nautical time until a zone is picked.
+    if (PRESETS.some(p => p.name === d.name)) d.name = 'Custom place';
+    d.zone = -1; d.tz = Math.round(d.lon / 15);
+    $('place-status').textContent = `${fmtLatLon(d)}: using nautical time ${fmtOffset(d.tz)} — pick a timezone for civil time and DST.`;
+    syncControls(); renderDialList(); requestRender();
   };
   map.addEventListener('pointerdown', e => { mapDrag = true; map.setPointerCapture(e.pointerId); mapPlace(e); });
   map.addEventListener('pointermove', e => { if (mapDrag) mapPlace(e); });
-  map.addEventListener('pointerup', () => mapDrag = false);
-  $('view-reset').onclick = () => { state.cam = { yaw: 28, pitch: 38, dist: 11.5 }; render(); };
-  $('view-top').onclick = () => { state.cam.pitch = 82; render(); };
+  for (const ev of ['pointerup', 'pointercancel']) map.addEventListener(ev, () => mapDrag = false);
+  $('view-reset').onclick = () => { state.focus = false; state.cam = homeCam(); render(); };
+  $('view-top').onclick = () => { Object.assign(state.cam, { yaw: 0, pitch: 88 }); render(); }; // north up
+  $('view-focus').onclick = () => {
+    if (state.focus) { state.focus = false; state.cam = homeCam(); } else focusSelected();
+    render();
+  };
   $('play-day').onclick = e => togglePlay('day', e.target);
   $('play-year').onclick = e => togglePlay('year', e.target);
 
   // Orbit / zoom (mouse + touch, pinch)
-  let drag = null; const pointers = new Map();
+  const pointers = new Map();
+  let pinch = 0, travelled = 0;
   const stage = document.querySelector('.stage');
   stage.addEventListener('pointerdown', e => {
     if (e.target.closest('button')) return;
     stage.setPointerCapture(e.pointerId);
+    if (!pointers.size) travelled = 0;
     pointers.set(e.pointerId, [e.clientX, e.clientY]);
-    drag = { x: e.clientX, y: e.clientY };
+    pinch = 0;
   });
   stage.addEventListener('pointermove', e => {
-    if (!pointers.has(e.pointerId)) return;
     const prev = pointers.get(e.pointerId);
+    if (!prev) return;
     pointers.set(e.pointerId, [e.clientX, e.clientY]);
+    travelled += Math.hypot(e.clientX - prev[0], e.clientY - prev[1]);
     if (pointers.size === 2) {
       const [p1, p2] = [...pointers.values()];
-      const dNow = Math.hypot(p1[0] - p2[0], p1[1] - p2[1]);
-      if (drag?.pinch) state.cam.dist = clamp(state.cam.dist * drag.pinch / dNow, 4, 30);
-      drag = { pinch: dNow };
-    } else if (drag && drag.x !== undefined) {
+      const now = Math.hypot(p1[0] - p2[0], p1[1] - p2[1]);
+      if (pinch && now) state.cam.dist = clamp(state.cam.dist * pinch / now, 4, 45);
+      pinch = now;
+    } else if (pointers.size === 1) {
       state.cam.yaw -= (e.clientX - prev[0]) * 0.35;
-      state.cam.pitch = clamp(state.cam.pitch + (e.clientY - prev[1]) * 0.3, 4, 86);
+      state.cam.pitch = clamp(state.cam.pitch + (e.clientY - prev[1]) * 0.3, 4, 88);
     }
-    render();
+    requestRender();
   });
-  const endPointer = e => { pointers.delete(e.pointerId); if (!pointers.size) drag = null; };
-  stage.addEventListener('pointerup', endPointer);
+  const endPointer = e => { pointers.delete(e.pointerId); pinch = 0; };
+  stage.addEventListener('pointerup', e => {
+    if (pointers.size === 1 && pointers.has(e.pointerId) && travelled < 5) pickDial(e, stage);
+    endPointer(e);
+  });
   stage.addEventListener('pointercancel', endPointer);
   stage.addEventListener('wheel', e => {
     e.preventDefault();
-    state.cam.dist = clamp(state.cam.dist * (e.deltaY > 0 ? 1.1 : 0.9), 4, 30);
-    render();
+    state.cam.dist = clamp(state.cam.dist * Math.exp(clamp(e.deltaY, -100, 100) * 0.001), 4, 45);
+    requestRender();
   }, { passive: false });
-  window.addEventListener('resize', render);
+  window.addEventListener('resize', requestRender);
+  // Pasting a share link into the open page only changes the hash.
+  window.addEventListener('hashchange', () => {
+    setLive(false); stopPlay();
+    if (restoreFromHash()) { syncAll(); render(); }
+  });
 }
 const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
 
+/** Select the dial under a click. */
+function pickDial(e, stage) {
+  const rect = stage.getBoundingClientRect();
+  const x = e.clientX - rect.left, y = e.clientY - rect.top;
+  let best = null;
+  state.dials.forEach((d, i) => {
+    const p = view && view.project([benchX(i), 0, d.type === 1 ? 1.6 : 0.7]);
+    if (!p) return;
+    const gap = Math.hypot(p.x - x, p.y - y) / (2 * view.focal / p.z);
+    if (gap < 1 && (!best || gap < best.gap)) best = { d, gap };
+  });
+  if (!best || best.d.id === state.selectedId) return;
+  state.selectedId = best.d.id;
+  syncControls(); renderDialList(); render();
+}
+/** Bring the camera to the selected dial, on the side its face looks to. */
+function focusSelected() {
+  state.focus = true;
+  state.cam = { yaw: 28, pitch: 38, dist: 8 };
+  const { normal } = evaluate(selected(), state.dateA, state.clockMin, false);
+  if (Math.hypot(normal[0], normal[1]) > 0.5) {
+    state.cam.yaw = Math.atan2(normal[0], -normal[1]) * 180 / Math.PI + 20;
+    state.cam.pitch = 24;
+  }
+}
+
 let playTimer = null;
+function stopPlay() {
+  clearInterval(playTimer); playTimer = null; state.playing = null;
+  $('play-day').textContent = '▶ Play day';
+  $('play-year').textContent = '▶ Play year';
+}
 function togglePlay(kind, btn) {
-  const stop = () => {
-    clearInterval(playTimer); playTimer = null; state.playing = null;
-    $('play-day').textContent = '▶ Play day';
-    $('play-year').textContent = '▶ Play year';
-  };
-  if (state.playing === kind) { stop(); return; }
-  stop();
+  const wasPlaying = state.playing;
+  stopPlay();
+  if (wasPlaying === kind) return;
+  setLive(false);
   state.playing = kind;
   btn.textContent = kind === 'day' ? '⏸ Pause day' : '⏸ Pause year';
   playTimer = setInterval(() => {
     if (kind === 'day') {
-      state.clockMin = (state.clockMin + 4) % 1440;
+      state.clockMin = (Math.floor(state.clockMin) + 4) % 1440;
       $('clock').value = state.clockMin;
       $('clock-label').textContent = fmtClockMin(state.clockMin);
     } else {
@@ -1842,14 +2046,22 @@ function tourScene() {
                  exotic: false, moon: true };
   state.penumbra = 1;
   state.chartMetric = 'eot';
-  const d = selected();
-  d.magneticAuto = true;
+  state.focus = false;
+  state.cam = homeCam();
+}
+/** Tour scenes with a single dial. */
+function tourSolo(preset) {
+  tourScene();
+  state.dials = [makeDial(preset)];
+  state.selectedId = state.dials[0].id;
+  state.compare = false;
+  state.cam = homeCam();
 }
 
 const TOUR_STEPS = [
   {
     title: 'Welcome to the bench',
-    body: 'Two sundials side by side: Sofia and Sydney. The amber shadow is ' +
+    body: 'Two sundials side by side: Sofia and Sydney. The dark shadow is ' +
       '21 June, the cyan ghost is 21 December, both at 12:00 local clock time. ' +
       'Notice Sydney\'s gnomon leans south and its noon line points south — ' +
       'southern-hemisphere dials are mirror images. Drag to orbit, scroll to zoom.',
@@ -1859,7 +2071,7 @@ const TOUR_STEPS = [
   {
     title: 'The dial disagrees with the clock',
     body: 'Same clock time, different shadow: apparent solar time differs from ' +
-      'clock time by longitude (Sofia is east of its timezone meridian) plus ' +
+      'clock time by longitude (Sofia is west of its timezone meridian) plus ' +
       'the equation of time. The readout breaks the difference down. ' +
       'Scrub the clock slider and watch both shadows move.',
     target: '#readout',
@@ -1870,18 +2082,18 @@ const TOUR_STEPS = [
     body: 'This dial is now rotated 15° off true north. The style no longer ' +
       'points at the celestial pole, so the reading error in the readout is ' +
       'large and varies through the day. Azimuth, tilt, wall declination and ' +
-      'gnomon angle are all adjustable — "Re-align to true north" fixes it.',
+      'gnomon angle are all adjustable — "Re-align perfectly" fixes it.',
     target: '#f-azimuth',
     apply: () => { tourScene(); selected().azimuth = 15; },
   },
   {
     title: 'Magnetic north is not true north',
-    body: 'The compass rose shows true north (red) and magnetic north from ' +
-      'WMM2025 / IGRF-14, auto by place and date: Sofia +5.7°E today, but ' +
-      '-5.5° in 1900. Align a real dial by compass without correcting and ' +
-      'you bake that error in.',
+    body: 'The compass rose shows true north (red) and magnetic north (cyan) from ' +
+      'WMM2025 / IGRF-14, by place and date: about +5.7° in Sofia today, but ' +
+      '−5.5° in 1900. This Sofia dial was set up with a compass and nothing ' +
+      'else, so that error is baked into its reading.',
     target: '#f-magnetic-auto',
-    apply: () => { tourScene(); state.cam = { yaw: 0, pitch: 70, dist: 11.5 }; },
+    apply: () => { tourScene(); selected().magneticAuto = true; Object.assign(state.cam, { yaw: 0, pitch: 70 }); },
   },
   {
     title: 'A dial that reads clock time',
@@ -1890,16 +2102,16 @@ const TOUR_STEPS = [
       'equation of time and longitude. Engrave these and the dial reads ' +
       'your watch, no correction table needed.',
     target: '#show-clockcurves',
-    apply: () => { tourScene(); state.show.clockcurves = true; },
+    apply: () => { tourScene(); state.show.clockcurves = true; focusSelected(); },
   },
   {
     title: 'Italian and Babylonian hours',
     body: 'Renaissance timekeeping: Italian hours count from sunset ' +
-      '(24 = sunset), Babylonian from sunrise. Their curves arc around the ' +
-      'plate rim in rust and violet; read where the style shadow crosses. ' +
+      '(24 = sunset), Babylonian from sunrise. Their lines cross the ' +
+      'plate in rust and violet; read them with the tip of the shadow. ' +
       'At the equinox, noon is Italian 18, Babylonian 6.',
     target: '#show-exotic',
-    apply: () => { tourScene(); state.show.exotic = true; state.dateA = '2026-09-22'; },
+    apply: () => { tourScene(); state.show.exotic = true; state.dateA = '2026-09-22'; focusSelected(); },
   },
   {
     title: 'The human dial',
@@ -1908,7 +2120,7 @@ const TOUR_STEPS = [
       'ellipse. Garden-sized versions are a classic. Other types: vertical ' +
       '(declining walls), equatorial, and general inclining/reclining planes.',
     target: '#f-type',
-    apply: () => { tourScene(); selected().type = 3; },
+    apply: () => { tourScene(); selected().type = 3; focusSelected(); },
   },
   {
     title: 'Moon dial',
@@ -1918,29 +2130,23 @@ const TOUR_STEPS = [
       'correction beside the rule of thumb.',
     target: '#moon-table',
     apply: () => {
-      tourScene();
-      state.dials = [makeDial(PRESETS[0])];
-      state.selectedId = state.dials[0].id;
-      state.compare = false;
+      tourSolo(PRESETS[0]);
       state.dateA = '2024-06-22';
       state.clockMin = 23 * 60;
     },
   },
   {
     title: 'Eclipse mode',
-    body: 'The bench is set to the next eclipse visible from Sofia. The sky ' +
-      'dims, the Sun becomes a crescent, shadow contrast fades and the ' +
-      'penumbra widens with obscuration. "Find next eclipse here" does this ' +
-      'for any place and date.',
+    body: 'The bench is set to the August 2027 eclipse in Sofia. The sky ' +
+      'dims and the Sun becomes a crescent, which is then what casts the ' +
+      'shadow edge. "Find next eclipse here" does this for any place and date; ' +
+      'press it again for the one after.',
     target: '#next-eclipse',
     apply: () => {
-      tourScene();
-      state.dials = [makeDial(PRESETS[0])];
-      state.selectedId = state.dials[0].id;
-      state.compare = false;
-      state.dateA = '2026-01-01';
+      tourSolo(PRESETS[0]);
+      state.dateA = '2027-01-01';
       state.clockMin = 720;
-      syncTourControls();
+      syncAll();
       $('next-eclipse').onclick();
     },
   },
@@ -1952,10 +2158,7 @@ const TOUR_STEPS = [
       'Set any historical date and both follow.',
     target: '#f-zone',
     apply: () => {
-      tourScene();
-      state.dials = [makeDial(PRESETS[3])]; // London
-      state.selectedId = state.dials[0].id;
-      state.compare = false;
+      tourSolo(PRESETS[3]); // London
       state.dateA = '1945-07-01';
       state.clockMin = 720;
     },
@@ -1980,29 +2183,26 @@ const TOUR_STEPS = [
   },
 ];
 
-function syncTourControls() {
+/** Push the whole state into the page's controls. */
+function syncAll() {
   syncControls();
   renderDialList();
   $('date-a').value = state.dateA;
   $('date-b').value = state.dateB;
   $('compare').checked = state.compare;
   $('clock').value = Math.floor(state.clockMin);
-  $('clock-label').textContent = fmtClockMin(state.clockMin);
-  for (const [id, key] of [['show-sunpath', 'sunpath'], ['show-analemma', 'analemma'],
-                           ['show-numerals', 'numerals'], ['show-compass', 'compass'],
-                           ['show-labels', 'labels'], ['show-webgl', 'webgl'],
-                           ['show-clockcurves', 'clockcurves'], ['show-exotic', 'exotic'],
-                           ['show-moon', 'moon']])
-    $(id).checked = !!state.show[key];
-  const cm = $('chart-metric');
-  if (cm && state.chartMetric) cm.value = state.chartMetric;
+  $('clock-label').textContent = fmtClockMin(Math.floor(state.clockMin));
+  for (const key of Object.keys(state.show)) $(`show-${key}`).checked = state.show[key];
+  $('chart-metric').value = state.chartMetric;
+  $('clock-basis').value = state.clockBasis;
+  $('f-penumbra').value = state.penumbra;
 }
 
 function tourShow(idx) {
   tour.idx = idx;
   const step = TOUR_STEPS[idx];
   step.apply();
-  syncTourControls();
+  syncAll();
   render();
   $('tour-title').textContent = `${idx + 1} / ${TOUR_STEPS.length} · ${step.title}`;
   $('tour-body').textContent = step.body;
@@ -2011,6 +2211,8 @@ function tourShow(idx) {
   document.querySelectorAll('.tour-spot').forEach(el => el.classList.remove('tour-spot'));
   const el = document.querySelector(step.target);
   if (el) {
+    const fold = el.closest('details');
+    if (fold) fold.open = true;
     el.classList.add('tour-spot');
     if (el.scrollIntoView) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
   }
@@ -2018,6 +2220,8 @@ function tourShow(idx) {
 
 function tourStart() {
   if (!wasm) return;
+  setLive(false); stopPlay();
+  if (tour.snapshot) return; // already running
   tour.snapshot = encodeState();
   $('tour-card').hidden = false;
   tourShow(0);
@@ -2030,7 +2234,7 @@ function tourEnd() {
   if (tour.snapshot) {
     decodeState(tour.snapshot);
     tour.snapshot = null;
-    syncTourControls();
+    syncAll();
     render();
   }
 }
@@ -2038,47 +2242,35 @@ function tourEnd() {
 /* ---------------- boot ---------------- */
 restoreFromHash();
 bind();
-syncControls();
-renderDialList();
-$('date-a').value = state.dateA;
-$('date-b').value = state.dateB;
-$('compare').checked = state.compare;
-$('clock').value = Math.floor(state.clockMin);
-$('clock-label').textContent = fmtClockMin(state.clockMin);
-for (const [id, key] of [['show-sunpath', 'sunpath'], ['show-analemma', 'analemma'],
-                         ['show-numerals', 'numerals'], ['show-compass', 'compass'],
-                         ['show-labels', 'labels'], ['show-webgl', 'webgl'],
-                         ['show-clockcurves', 'clockcurves'], ['show-exotic', 'exotic'], ['show-moon', 'moon']])
-  $(id).checked = !!state.show[key];
-$('clock-basis').value = state.clockBasis;
-$('f-penumbra').value = state.penumbra;
-window.__sundial = { state, encodeState, decodeState, setLive, tourStart, tourEnd, TOUR_STEPS };
+syncAll();
+window.__sundial = { state, render, encodeState, decodeState, setLive, tourStart, tourEnd, TOUR_STEPS };
 $('tour').onclick = tourStart;
 $('tour-next').onclick = () =>
   tour.idx >= TOUR_STEPS.length - 1 ? tourEnd() : tourShow(tour.idx + 1);
 $('tour-prev').onclick = () => { if (tour.idx > 0) tourShow(tour.idx - 1); };
 $('tour-skip').onclick = tourEnd;
 if (document.addEventListener) document.addEventListener('keydown', e => {
-  if (tour.idx < 0) return;
+  if (tour.idx < 0 || /^(INPUT|SELECT)$/.test(e.target.tagName)) return;
   if (e.key === 'Escape') tourEnd();
   else if (e.key === 'ArrowRight') $('tour-next').onclick();
   else if (e.key === 'ArrowLeft') $('tour-prev').onclick();
 });
 // Classic moon-dial correction table: add age * 48 minutes.
-$('moon-table').innerHTML = '<table>' + Array.from({ length: 30 }, (_, age) =>
-  `<tr><td>age ${age}d</td><td>+${(age * 0.8).toFixed(1)}h</td></tr>`).join('') + '</table>';
+$('moon-table').innerHTML = Array.from({ length: 30 }, (_, age) =>
+  `<span>${age} d <b>+${(age * 0.8).toFixed(1)} h</b></span>`).join('');
 loadWasm()
   .then(() => {
     $('f-zone').innerHTML = '<option value="-1">Manual offset</option>' +
       Array.from({ length: wasm.sundial_zone_count() }, (_, i) =>
         `<option value="${i}">${zoneName(i)}</option>`).join('');
+    resolveZones();
     syncControls();
     render();
   })
   .catch(err => {
     document.getElementById('wasm-status').textContent = '⚠ ' + err.message;
     document.getElementById('readout').innerHTML =
-      `<p class="warn">The Rust/WebAssembly core did not load: ${err.message}</p>
+      `<p class="warn">The Rust/WebAssembly core did not load: ${escapeHtml(err.message)}</p>
        <p class="note">Serve the folder over HTTP (e.g. <code>python3 -m http.server</code> in
        <code>web/</code>) or open the single-file <code>dist/index.html</code> build.</p>`;
   });

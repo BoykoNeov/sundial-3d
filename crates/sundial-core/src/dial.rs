@@ -18,7 +18,7 @@
 //! latitude while tilting the style, to show the error a wrong-latitude
 //! gnomon introduces.
 
-use crate::solar::{norm180, polar_axis, solar_position, sun_vector, SolarPosition};
+use crate::solar::{polar_axis, solar_position, sun_vector, SolarPosition};
 use crate::vec3::Vec3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,9 +117,29 @@ pub struct HourLine {
     /// the afternoon side. For a horizontal dial at latitude phi this is
     /// atan(sin(phi) * tan(H)); equatorial dials give exactly H.
     pub angle_from_noon_deg: f64,
-    /// False when the line is degenerate (Sun direction parallel to plane).
+    /// False when the line is degenerate (style parallel to the plane).
     pub valid: bool,
+    /// Whether the Sun can ever shine on the face within an hour of this
+    /// time. A south wall never sees the 04:00 Sun, so engraving that line
+    /// would be noise; views and plates skip lines with this unset.
+    pub reachable: bool,
 }
+
+impl HourLine {
+    pub fn engraved(&self) -> bool {
+        self.valid && self.reachable
+    }
+}
+
+/// Below this style-to-plate angle a centre-gnomon dial does not work: every
+/// hour line collapses onto the style itself (a horizontal dial on the
+/// equator, a wall facing due east or west). Such dials need a style raised
+/// parallel to the plate, which this model does not build.
+pub const MIN_STYLE_ANGLE_DEG: f64 = 0.25;
+
+/// Painted hours run 04:00-20:00 apparent, i.e. hour angles within +/-120
+/// degrees; allow two minutes past the last line.
+const MAX_PAINTED_HOUR_ANGLE_DEG: f64 = 120.5;
 
 #[derive(Clone, Debug)]
 pub struct DialFrame {
@@ -157,7 +177,8 @@ pub struct Shadow {
     pub length: f64,
     /// Apparent solar time the shadow *indicates* against the painted hour
     /// lines. Equals true apparent time only when the dial is correctly
-    /// aligned with a correct gnomon. NaN when there is no shadow.
+    /// aligned with a correct gnomon. NaN when there is no shadow or it falls
+    /// outside the painted hours.
     pub indicated_solar_time_h: f64,
 }
 
@@ -166,6 +187,17 @@ pub struct Evaluation {
     pub solar: SolarPosition,
     pub frame: DialFrame,
     pub shadow: Shadow,
+}
+
+/// Can the Sun light the face (and be up) within an hour of this hour angle,
+/// on at least one of the solstices or equinoxes?
+fn face_lit_near(lat: f64, normal: Vec3, hour_angle_deg: f64) -> bool {
+    [-15.0, -7.5, 0.0, 7.5, 15.0].into_iter().any(|dh| {
+        [23.44, 0.0, -23.44].into_iter().any(|decl| {
+            let sun = sun_vector(lat, decl, hour_angle_deg + dh);
+            sun.z > 0.0 && sun.dot(normal) > 1e-6
+        })
+    })
 }
 
 /// Shadow direction of the style for a given hour angle, in the
@@ -225,11 +257,51 @@ pub fn analemmatic_date_offset(lat_deg: f64, declination_deg: f64) -> f64 {
     ANALEMMATIC_M * lat_deg.to_radians().cos() * declination_deg.to_radians().tan()
 }
 
+/// The noon point lies north of the ellipse centre in the northern
+/// hemisphere and south of it in the southern.
+fn analemmatic_noon_sign(lat_deg: f64) -> f64 {
+    if lat_deg < 0.0 { -1.0 } else { 1.0 }
+}
+
+/// Apparent solar time read off an analemmatic dial: where the shadow ray
+/// from the gnomon foot (`foot_v` on the date scale) along `(su, sv)` crosses
+/// the ellipse of hour points. Solved in closed form.
+///
+/// In the tropics the foot can stand outside the ellipse and the ray crosses
+/// it twice — a real ambiguity of these dials, which a reader settles by
+/// knowing morning from afternoon; `near_h` plays that part here.
+fn analemmatic_indicated_time(cfg: &DialConfig, foot_v: f64, su: f64, sv: f64, near_h: f64) -> f64 {
+    // cross(P(H) - foot, s) = 0 with P = M (sin H, sin(lat) cos H)
+    //   =>  sv sin H - su sin(lat) cos H = -su foot_v / M
+    let k = cfg.latitude_deg.to_radians().sin();
+    let (a, b, c) = (sv, -su * k, -su * foot_v / ANALEMMATIC_M);
+    let r = a.hypot(b);
+    if r < 1e-12 || c.abs() > r {
+        return f64::NAN; // the ray misses the ellipse
+    }
+    let phase = b.atan2(a); // r sin(H + phase) = c
+    let first = (c / r).asin();
+    let clock_gap = |h: f64| ((h - near_h + 12.0).rem_euclid(24.0) - 12.0).abs();
+    [first - phase, std::f64::consts::PI - first - phase]
+        .into_iter()
+        .map(|h| crate::solar::norm180(h.to_degrees()))
+        .filter(|h| h.abs() <= MAX_PAINTED_HOUR_ANGLE_DEG)
+        .filter(|&h| {
+            // Ahead of the reader, not behind; and an hour the Sun is up.
+            let (pu, pv) = analemmatic_hour_point(cfg.latitude_deg, 12.0 + h / 15.0);
+            pu * su + (pv - foot_v) * sv > 0.0
+        })
+        .map(|h| 12.0 + h / 15.0)
+        .min_by(|x, y| clock_gap(*x).total_cmp(&clock_gap(*y)))
+        .unwrap_or(f64::NAN)
+}
+
 fn build_analemmatic_frame(cfg: &DialConfig) -> DialFrame {
     let (u0, v0, n0) = (Vec3::EAST, Vec3::NORTH, Vec3::UP);
     let d = analemmatic_date_offset(cfg.latitude_deg, cfg.declination_deg);
     let base_point = Vec3::new(0.0, d, 0.0);
     let tip = Vec3::new(0.0, d, 0.95); // the person, roughly
+    let noon_sign = analemmatic_noon_sign(cfg.latitude_deg);
     let mut hour_lines = Vec::new();
     for h in 4..=20 {
         let (du, dv) = analemmatic_hour_point(cfg.latitude_deg, h as f64);
@@ -237,8 +309,9 @@ fn build_analemmatic_frame(cfg: &DialConfig) -> DialFrame {
             hour: h as f64,
             // For this dial type the "direction" is the hour *point* itself.
             direction: Vec3::new(du, dv, 0.0),
-            angle_from_noon_deg: du.atan2(dv).to_degrees(),
+            angle_from_noon_deg: du.atan2(dv * noon_sign).to_degrees(),
             valid: true,
+            reachable: face_lit_near(cfg.latitude_deg, n0, 15.0 * (h as f64 - 12.0)),
         });
     }
     let total_azimuth = cfg.azimuth_deg + cfg.magnetic_declination_deg;
@@ -353,9 +426,11 @@ pub fn build_frame(cfg: &DialConfig) -> DialFrame {
     // the north and -v in the south (noon shadow points south there).
     let noon_dir = style_shadow_direction(lat, style_true, n0, 0.0).unwrap_or(v0);
     let noon_sign = if noon_dir.dot(v0) < 0.0 { -1.0 } else { 1.0 };
+    let readable = correct_angle >= MIN_STYLE_ANGLE_DEG;
     let mut hour_lines = Vec::new();
     for h in 4..=20 {
         let hour_angle = 15.0 * (h as f64 - 12.0);
+        let reachable = face_lit_near(lat, n0, hour_angle);
         match style_shadow_direction(lat, style_true, n0, hour_angle) {
             Some(dir) => {
                 let ang = angle_from_noon(dir, u0, v0 * noon_sign);
@@ -363,7 +438,8 @@ pub fn build_frame(cfg: &DialConfig) -> DialFrame {
                     hour: h as f64,
                     direction: dir,
                     angle_from_noon_deg: ang,
-                    valid: true,
+                    valid: readable,
+                    reachable,
                 });
             }
             None => hour_lines.push(HourLine {
@@ -371,6 +447,7 @@ pub fn build_frame(cfg: &DialConfig) -> DialFrame {
                 direction: v0,
                 angle_from_noon_deg: f64::NAN,
                 valid: false,
+                reachable,
             }),
         }
     }
@@ -413,76 +490,49 @@ pub fn project_onto_plane(point: Vec3, sun: Vec3, normal: Vec3) -> Option<Vec3> 
     Some(point - sun * (point.dot(normal) / denom))
 }
 
-/// Apparent solar time a shadow angle indicates, by inverting the painted
-/// hour-line angle function (monotonic in hour angle for sane dials).
-fn indicated_time(cfg: &DialConfig, frame: &DialFrame, shadow_dir: Vec3) -> f64 {
-    // Work in dial coordinates: painted-line angles are invariant under the
-    // whole-dial rotation, so compare angles, not world directions.
-    let noon = frame
+/// +1 when the noon line runs along +v in dial coordinates, -1 along -v.
+fn noon_sign(frame: &DialFrame) -> f64 {
+    let down = frame
         .hour_lines
         .iter()
-        .find(|l| (l.hour - 12.0).abs() < 1e-9 && l.valid);
-    let noon_sign = match noon {
-        Some(l) if l.direction.dot(frame.v) < 0.0 => -1.0,
-        _ => 1.0,
-    };
-    let target = angle_from_noon(shadow_dir, frame.u, frame.v * noon_sign);
+        .any(|l| l.hour == 12.0 && l.direction.dot(frame.v) < 0.0);
+    if down { -1.0 } else { 1.0 }
+}
 
-    // Recompute the theoretical angle(H) in the un-rotated frame.
-    let flat = DialConfig {
+/// Apparent solar time a shadow direction indicates against the painted hour
+/// lines. NaN outside the painted hours (04:00-20:00 apparent, e.g. under the
+/// midnight Sun) and on dials whose hour lines are degenerate.
+///
+/// Exact inversion: hour line, style and the Sun that draws it are coplanar,
+/// so removing the style component from the shadow direction leaves the
+/// direction *away* from the Sun within the equatorial plane — whose angle
+/// from the meridian is the hour angle.
+fn indicated_time(cfg: &DialConfig, frame: &DialFrame, shadow_dir: Vec3) -> f64 {
+    if frame.correct_gnomon_angle_deg < MIN_STYLE_ANGLE_DEG {
+        return f64::NAN;
+    }
+    // The painted lines turn with the dial, so carry the shadow back into
+    // the correctly installed frame through its dial coordinates.
+    let flat = build_frame(&installed(cfg));
+    let d = flat.u * shadow_dir.dot(frame.u) + flat.v * shadow_dir.dot(frame.v);
+    let toward_sun = flat.style * d.dot(flat.style) - d;
+    let meridian = sun_vector(cfg.latitude_deg, 0.0, 0.0);
+    let hour_angle = (-toward_sun.x).atan2(toward_sun.dot(meridian)).to_degrees();
+    if hour_angle.abs() > MAX_PAINTED_HOUR_ANGLE_DEG {
+        return f64::NAN;
+    }
+    12.0 + hour_angle / 15.0
+}
+
+/// The same dial, correctly installed: what the hour lines are painted for.
+fn installed(cfg: &DialConfig) -> DialConfig {
+    DialConfig {
         azimuth_deg: 0.0,
         magnetic_declination_deg: 0.0,
         tilt_deg: 0.0,
         gnomon_angle_override_deg: None,
         ..*cfg
-    };
-    let flat_frame = build_frame(&flat);
-    let angle_at = |hour_angle: f64| -> Option<f64> {
-        let dir = style_shadow_direction(
-            cfg.latitude_deg,
-            flat_frame.style,
-            flat_frame.normal,
-            hour_angle,
-        )?;
-        Some(angle_from_noon(dir, flat_frame.u, flat_frame.v * noon_sign))
-    };
-
-    // Coarse scan then golden-section refinement on angular difference.
-    let diff = |h: f64| -> f64 {
-        match angle_at(h) {
-            Some(a) => norm180(a - target).abs(),
-            None => f64::INFINITY,
-        }
-    };
-    // Restrict to the painted hours (04:00-20:00 apparent). Outside that
-    // range the shadow-line direction repeats 12 h away, so an unrestricted
-    // search can match a shadow to the wrong half of the day.
-    let (mut best_h, mut best_d) = (0.0, f64::INFINITY);
-    let mut h = -120.0;
-    while h <= 120.0 {
-        let d = diff(h);
-        if d < best_d {
-            best_d = d;
-            best_h = h;
-        }
-        h += 1.0;
     }
-    let (mut lo, mut hi) = (best_h - 1.0, best_h + 1.0);
-    for _ in 0..60 {
-        let m1 = lo + (hi - lo) * 0.381_966;
-        let m2 = lo + (hi - lo) * 0.618_034;
-        if diff(m1) < diff(m2) {
-            hi = m2;
-        } else {
-            lo = m1;
-        }
-    }
-    if best_d > 5.0 {
-        // Shadow falls outside the painted hour lines (e.g. midnight Sun):
-        // the dial simply does not read a time.
-        return f64::NAN;
-    }
-    12.0 + ((lo + hi) / 2.0) / 15.0
 }
 
 /// Everything for one dial at one instant: solar position, frame, shadow.
@@ -493,7 +543,8 @@ pub fn evaluate(jd_utc: f64, tz_offset_h: f64, cfg: &DialConfig) -> Evaluation {
     let cfg = &cfg_owned;
     let frame = build_frame(cfg);
     let sun = solar.sun_vector;
-    let above = solar.altitude_deg > 0.0;
+    // The refracted Sun casts the shadow, so it is also what must be up.
+    let above = solar.apparent_altitude_deg > 0.0;
     let in_front = sun.dot(frame.normal) > 1e-9;
     let valid = above && in_front;
 
@@ -510,43 +561,24 @@ pub fn evaluate(jd_utc: f64, tz_offset_h: f64, cfg: &DialConfig) -> Evaluation {
     let (angle, length, indicated) = if cfg.dial_type == DialType::Analemmatic {
         if valid {
             let dir = tip_shadow - base_shadow;
-            let ang = dir.dot(frame.u).atan2(dir.dot(frame.v)).to_degrees();
-            // Indicated time: hour point whose direction from the gnomon
-            // base best matches the shadow direction.
-            let base_du = frame.gnomon_base_point.dot(frame.u);
-            let base_dv = frame.gnomon_base_point.dot(frame.v);
-            let shadow_ang = (dir.dot(frame.u)).atan2(dir.dot(frame.v));
-            let (mut best_h, mut best_d) = (0.0, f64::INFINITY);
-            let mut hh = 4.0;
-            while hh <= 20.0 {
-                let (du, dv) = analemmatic_hour_point(cfg.latitude_deg, hh);
-                let a = (du - base_du).atan2(dv - base_dv);
-                let diff = norm180((a - shadow_ang).to_degrees()).abs();
-                if diff < best_d {
-                    best_d = diff;
-                    best_h = hh;
-                }
-                hh += 0.01;
-            }
+            let (su, sv) = (dir.dot(frame.u), dir.dot(frame.v));
             (
-                ang,
+                su.atan2(sv * analemmatic_noon_sign(cfg.latitude_deg)).to_degrees(),
                 dir.length(),
-                if best_d > 5.0 { f64::NAN } else { best_h },
+                analemmatic_indicated_time(
+                    cfg,
+                    frame.gnomon_base_point.dot(frame.v),
+                    su,
+                    sv,
+                    solar.apparent_solar_time_h,
+                ),
             )
         } else {
             (f64::NAN, 0.0, f64::NAN)
         }
     } else if valid && tip_shadow.length() > 1e-9 {
-        let noon = frame
-            .hour_lines
-            .iter()
-            .find(|l| (l.hour - 12.0).abs() < 1e-9 && l.valid);
-        let noon_sign = match noon {
-            Some(l) if l.direction.dot(frame.v) < 0.0 => -1.0,
-            _ => 1.0,
-        };
         (
-            angle_from_noon(tip_shadow, frame.u, frame.v * noon_sign),
+            angle_from_noon(tip_shadow, frame.u, frame.v * noon_sign(&frame)),
             tip_shadow.length(),
             indicated_time(cfg, &frame, tip_shadow.normalized()),
         )
@@ -598,14 +630,7 @@ pub fn painted_line_direction(cfg: &DialConfig, hour: f64) -> Option<(f64, f64)>
     if cfg.dial_type == DialType::Analemmatic {
         return Some(analemmatic_hour_point(cfg.latitude_deg, hour));
     }
-    let flat = DialConfig {
-        azimuth_deg: 0.0,
-        magnetic_declination_deg: 0.0,
-        tilt_deg: 0.0,
-        gnomon_angle_override_deg: None,
-        ..*cfg
-    };
-    let frame = build_frame(&flat);
+    let frame = build_frame(&installed(cfg));
     let dir = style_shadow_direction(
         cfg.latitude_deg,
         frame.style,
@@ -626,14 +651,7 @@ pub fn nodus_shadow_dial_coords(
     if cfg.dial_type == DialType::Analemmatic {
         return None; // the "nodus" is a person; date curves don't apply
     }
-    let flat = DialConfig {
-        azimuth_deg: 0.0,
-        magnetic_declination_deg: 0.0,
-        tilt_deg: 0.0,
-        gnomon_angle_override_deg: None,
-        ..*cfg
-    };
-    let frame = build_frame(&flat);
+    let frame = build_frame(&installed(cfg));
     let sun = sun_vector(cfg.latitude_deg, declination_deg, hour_angle_deg);
     if sun.z <= 0.0 || sun.dot(frame.normal) <= 1e-9 {
         return None;
@@ -663,16 +681,11 @@ pub fn clock_time_curve(
     if cfg.dial_type == DialType::Analemmatic {
         return Vec::new();
     }
-    let flat = DialConfig {
-        azimuth_deg: 0.0,
-        magnetic_declination_deg: 0.0,
-        tilt_deg: 0.0,
-        gnomon_angle_override_deg: None,
-        ..*cfg
-    };
-    let frame = build_frame(&flat);
+    let frame = build_frame(&installed(cfg));
     let mut pts = Vec::new();
-    for doy in 0..365u32 {
+    let days = (crate::tz::days_from_civil(year + 1, 1, 1)
+        - crate::tz::days_from_civil(year, 1, 1)) as u32;
+    for doy in 0..days {
         // Julian day of this date at the given clock time.
         let jd = crate::solar::julian_day(year, 1, 1, clock_hour - tz_offset_h) + doy as f64;
         let coords = crate::solar::solar_coordinates(jd);
@@ -714,14 +727,18 @@ pub fn sunrise_hour_angle(lat_deg: f64, declination_deg: f64) -> f64 {
 /// At the equinox noon reads Italian 18, Babylonian 6.
 pub fn exotic_hour_readings(apparent_h: f64, h0_deg: f64) -> (f64, f64) {
     let italian = (apparent_h + 12.0 - h0_deg / 15.0).rem_euclid(24.0);
-    let babylonian = apparent_h - 12.0 + h0_deg / 15.0;
+    let babylonian = (apparent_h - 12.0 + h0_deg / 15.0).rem_euclid(24.0);
     (italian, babylonian)
 }
 
-/// Engraved curve for one exotic hour: locus of the style-shadow direction
-/// (at plate radius) when the Italian/Babylonian reading equals `hour`, as
-/// declination sweeps the year — the diagonal families on Renaissance dials.
-/// Read where the style shadow edge crosses the curve.
+/// Declination step between neighbouring `exotic_hour_curve` points, degrees.
+pub const EXOTIC_DECLINATION_STEP_DEG: f64 = 0.586;
+
+/// Engraved line for one exotic hour: locus of the *nodus* shadow when the
+/// Italian/Babylonian reading equals `hour`, as declination sweeps the year —
+/// the diagonal families on Renaissance dials. Read with the tip of the
+/// shadow, like the date curves. Because "n hours from the horizon" is a
+/// great circle, each one is a straight line on any flat dial.
 ///   Italian:    H = 15*(hour-24) + H0(decl)
 ///   Babylonian: H = 15*hour - H0(decl)
 /// Returns (du, dv, declination_deg) points in dial coordinates.
@@ -733,46 +750,28 @@ pub fn exotic_hour_curve(
     if cfg.dial_type == DialType::Analemmatic {
         return Vec::new();
     }
-    let flat = DialConfig {
-        azimuth_deg: 0.0,
-        magnetic_declination_deg: 0.0,
-        tilt_deg: 0.0,
-        gnomon_angle_override_deg: None,
-        ..*cfg
-    };
-    let frame = build_frame(&flat);
+    let frame = build_frame(&installed(cfg));
     let mut pts = Vec::new();
-    let mut decl = -23.44;
-    while decl <= 23.44 {
+    for i in -40..=40 {
+        let decl = i as f64 * EXOTIC_DECLINATION_STEP_DEG;
         let h0 = sunrise_hour_angle(cfg.latitude_deg, decl);
-        if h0.is_finite() {
-            let hour_angle = match kind {
-                ExoticHours::Italian => 15.0 * (hour - 24.0) + h0,
-                ExoticHours::Babylonian => 15.0 * hour - h0,
-            };
-            if hour_angle.abs() < h0 {
-                let sun = sun_vector(cfg.latitude_deg, decl, hour_angle);
-                if sun.dot(frame.normal) > 1e-9 {
-                    // Style shadow direction: intersection of the Sun/style
-                    // plane with the dial plane.
-                    let mut dir = frame.normal.cross(sun.cross(frame.style));
-                    if dir.length() > 1e-9 {
-                        dir = dir.normalized();
-                        // Orient toward the shadow side.
-                        if let Some(tip_shadow) =
-                            project_onto_plane(frame.gnomon_tip, sun, frame.normal)
-                        {
-                            if dir.dot(tip_shadow) < 0.0 {
-                                dir = dir * -1.0;
-                            }
-                            let r = 1.45;
-                            pts.push((dir.dot(frame.u) * r, dir.dot(frame.v) * r, decl));
-                        }
-                    }
-                }
-            }
+        if !h0.is_finite() {
+            continue;
         }
-        decl += 0.47;
+        let hour_angle = match kind {
+            ExoticHours::Italian => 15.0 * (hour - 24.0) + h0,
+            ExoticHours::Babylonian => 15.0 * hour - h0,
+        };
+        if hour_angle.abs() >= h0 {
+            continue; // before sunrise or after sunset at this declination
+        }
+        let sun = sun_vector(cfg.latitude_deg, decl, hour_angle);
+        if sun.dot(frame.normal) <= 1e-9 {
+            continue;
+        }
+        if let Some(shadow) = project_onto_plane(frame.gnomon_tip, sun, frame.normal) {
+            pts.push((shadow.dot(frame.u), shadow.dot(frame.v), decl));
+        }
     }
     pts
 }

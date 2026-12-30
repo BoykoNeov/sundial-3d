@@ -1,7 +1,7 @@
 //! Geomagnetic field from the World Magnetic Model 2025 (WMM2025, NOAA NCEI
 //! / British Geological Survey, public domain). Spherical harmonics to
 //! degree 12, Schmidt semi-normalised, epoch 2025.0 with secular variation;
-//! valid 2025-2030, extrapolated linearly outside that range.
+//! valid 2025-2030, extrapolated linearly to 2035 and frozen after that.
 //! Coefficients: WMM2025.COF (2024-11-13).
 
 /// [g, h, dg, dh] in nT (and nT/yr) for degree n=1..12, order m=0..n.
@@ -70,12 +70,15 @@ pub struct MagneticField {
 /// Field at geodetic latitude/longitude (degrees), altitude in metres,
 /// decimal year (2025.5 = mid-2025). WMM2025 for 2025-2030, IGRF-14
 /// (interpolated 5-year epochs) for 1900-2025, WMM secular variation
-/// extrapolated beyond 2030.
+/// extrapolated to 2035; a linear trend means nothing decades out, so later
+/// years return the 2035 field. At a geographic pole "north" depends on the
+/// meridian you arrive along, so the limit along `lon_deg` is returned.
 pub fn magnetic_field(lat_deg: f64, lon_deg: f64, altitude_m: f64, year: f64) -> MagneticField {
+    let lat_deg = lat_deg.clamp(-89.999, 89.999);
     if year < 2025.0 {
         return igrf_field(lat_deg, lon_deg, altitude_m, year);
     }
-    let dt = year - 2025.0;
+    let dt = (year - 2025.0).min(10.0);
     evaluate(lat_deg, lon_deg, altitude_m, 12, |idx, _, _| {
         let [g0, h0, dg, dh] = COEFFS[idx];
         (g0 + dt * dg, h0 + dt * dh)

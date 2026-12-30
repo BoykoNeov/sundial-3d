@@ -165,5 +165,22 @@ if (hook) {
   check('eclipse 2027 readout obscuration',
         documentStub.getElementById('readout').innerHTML.includes('Eclipse obscuration'));
 }
+// Every element the script looks up must exist in the page.
+{
+  const { readFileSync } = await import('node:fs');
+  const read = f => readFileSync(new URL(`../web/${f}`, import.meta.url), 'utf8');
+  const ids = new Set([...read('index.html').matchAll(/\bid="([^"]+)"/g)].map(m => m[1]));
+  const used = [...read('app.js').matchAll(/(?:\$|getElementById)\('([\w-]+)'\)/g)].map(m => m[1]);
+  check(`page has every id the script uses: ${used.filter(i => !ids.has(i)).join() || 'ok'}`,
+        used.every(i => ids.has(i)));
+}
+// Names from a share link are data, never markup.
+{
+  const hook = sandbox.window.__sundial;
+  hook.state.dials[0].name = '<img src=x onerror=alert(1)>';
+  hook.state.selectedId = hook.state.dials[0].id;
+  hook.render();
+  check('dial names are escaped', !documentStub.getElementById('readout').innerHTML.includes('<img'));
+}
 console.log(failures ? `\n${failures} failure(s)` : '\nUI smoke test passed');
 process.exit(failures ? 1 : 0);

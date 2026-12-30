@@ -16,6 +16,26 @@ fn fmt(x: f64) -> String {
     format!("{x:.2}")
 }
 
+/// Split an engraved curve where neighbouring points are missing (Sun down or
+/// behind the face, or off the plate), so no chord is drawn across the gap.
+/// `max_step` is the largest parameter jump that still counts as adjacent.
+fn runs(points: &[(f64, f64, f64)], max_step: f64) -> Vec<Vec<(f64, f64)>> {
+    let mut out: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut last = f64::NAN;
+    for &(du, dv, t) in points {
+        if du.abs() >= 2.2 || dv.abs() >= 2.2 {
+            continue;
+        }
+        if !((t - last).abs() <= max_step) {
+            out.push(Vec::new());
+        }
+        out.last_mut().unwrap().push((du, dv));
+        last = t;
+    }
+    out.retain(|run| run.len() > 1);
+    out
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SvgOptions {
     /// Roman numerals (traditional IIII for 4) instead of Arabic.
@@ -50,6 +70,9 @@ fn numeral(hour: f64, roman: bool) -> String {
     }
 }
 
+/// A4 width: the instructions need it even around a small plate.
+const MIN_PAGE_W: f64 = 210.0;
+
 pub fn generate_svg(cfg: &DialConfig, size_mm: f64) -> String {
     generate_svg_with_options(cfg, size_mm, SvgOptions::default())
 }
@@ -65,7 +88,7 @@ pub fn generate_svg_with_options(cfg: &DialConfig, size_mm: f64, opts: SvgOption
         gnomon_angle_override_deg: None,
         // Smaller gnomon than the 3D view: keeps the winter-solstice date
         // curve on the plate instead of metres beyond it.
-        gnomon_base: 0.55,
+        gnomon_base: 0.5,
         ..*cfg
     };
     let frame = build_frame(&flat);
@@ -77,15 +100,32 @@ pub fn generate_svg_with_options(cfg: &DialConfig, size_mm: f64, opts: SvgOption
         _ => size,
     };
     let margin = 18.0;
-    let title_h = 26.0;
+    let title_h = 37.0; // leaves room for the north arrow above the plate
     let footer_h = 95.0;
-    let page_w = size + 2.0 * margin;
+    let page_w = (size + 2.0 * margin).max(MIN_PAGE_W);
     let page_h = title_h + plate_h_mm + footer_h;
     let cx = page_w / 2.0;
     let cy = title_h + plate_h_mm / 2.0;
     // Dial coordinates -> page mm (v up the page).
     let px = |du: f64| cx + du * scale;
     let py = |dv: f64| cy - dv * scale;
+
+    let polyline = |run: &[(f64, f64)]| -> String {
+        run.iter()
+            .map(|(du, dv)| format!("{},{}", fmt(px(*du)), fmt(py(*dv))))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    // Is a point comfortably inside the plate (for labels)?
+    let on_plate = |du: f64, dv: f64| match cfg.dial_type {
+        DialType::Vertical => du.abs() < 1.55 && dv.abs() < 1.15,
+        _ => du.hypot(dv) < 1.56,
+    };
+    // Distance from the centre to the plate edge along a unit direction.
+    let edge = |du: f64, dv: f64| match cfg.dial_type {
+        DialType::Vertical => (1.65 / du.abs().max(1e-9)).min(1.25 / dv.abs().max(1e-9)),
+        _ => 1.65,
+    };
 
     let mut s = String::new();
     s.push_str(&format!(
@@ -116,7 +156,7 @@ pub fn generate_svg_with_options(cfg: &DialConfig, size_mm: f64, opts: SvgOption
     ));
     if let Some(tz) = opts.clock_tz_offset_h {
         s.push_str(&format!(
-            "<text x=\"{}\" y=\"24.5\" font-family=\"sans-serif\" font-size=\"4\" text-anchor=\"middle\" fill=\"#148f77\">teal figure-8s read clock time (UTC{:+.0}) from the nodus shadow</text>\n",
+            "<text x=\"{}\" y=\"24.5\" font-family=\"sans-serif\" font-size=\"4\" text-anchor=\"middle\" fill=\"#148f77\">teal figure-8s read clock time (UTC{:+}) from the nodus shadow</text>\n",
             fmt(cx), tz
         ));
     }
@@ -158,8 +198,8 @@ pub fn generate_svg_with_options(cfg: &DialConfig, size_mm: f64, opts: SvgOption
     let date_curves: Vec<(f64, &str, &str)> = if opts.zodiac_curves {
         vec![
             (23.44, "\u{264b} Cancer", "#c0392b"),
-            (20.15, "\u{264a}\u{2652} Gemini/Leo", "#ca6f1e"),
-            (11.47, "\u{2649}\u{2653} Taurus/Virgo", "#b7950b"),
+            (20.15, "\u{264a}\u{264c} Gemini/Leo", "#ca6f1e"),
+            (11.47, "\u{2649}\u{264d} Taurus/Virgo", "#b7950b"),
             (0.0, "\u{2648}\u{264e} Aries/Libra", "#2471a3"),
             (-11.47, "\u{264f}\u{2653} Scorpio/Pisces", "#1e8449"),
             (-20.15, "\u{2650}\u{2652} Sagittarius/Aquarius", "#117a65"),
@@ -173,25 +213,27 @@ pub fn generate_svg_with_options(cfg: &DialConfig, size_mm: f64, opts: SvgOption
         ]
     };
     for (decl, label, color) in date_curves {
-        let mut pts: Vec<String> = Vec::new();
-        let mut label_pt: Option<(f64, f64)> = None;
-        let mut h = -135.0;
-        while h <= 135.0 {
+        let mut pts = Vec::new();
+        for step in -45..=45 {
+            let h = step as f64 * 3.0;
             if let Some((du, dv)) = nodus_shadow_dial_coords(&flat, decl, h) {
-                if du.abs() < 2.2 && dv.abs() < 2.2 {
-                    pts.push(format!("{},{}", fmt(px(du)), fmt(py(dv))));
-                    if h.abs() < 7.5 {
-                        label_pt = Some((du, dv));
-                    }
-                }
+                pts.push((du, dv, h));
             }
-            h += 3.0;
         }
-        if pts.len() > 2 {
+        // Label near noon, or as close to it as the curve comes.
+        let label_pt = pts
+            .iter()
+            .filter(|p| on_plate(p.0, p.1))
+            .min_by(|a, b| a.2.abs().total_cmp(&b.2.abs()))
+            .map(|p| (p.0, p.1));
+        let curve_runs = runs(&pts, 3.1);
+        for run in &curve_runs {
             s.push_str(&format!(
                 "<polyline points=\"{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"0.45\" stroke-dasharray=\"2.2 1.4\"/>\n",
-                pts.join(" "), color
+                polyline(run), color
             ));
+        }
+        if !curve_runs.is_empty() {
             if let Some((du, dv)) = label_pt {
                 s.push_str(&format!(
                     "<text x=\"{}\" y=\"{}\" font-family=\"sans-serif\" font-size=\"3.6\" fill=\"{}\" text-anchor=\"middle\">{}</text>\n",
@@ -206,27 +248,24 @@ pub fn generate_svg_with_options(cfg: &DialConfig, size_mm: f64, opts: SvgOption
     if let Some(tz) = opts.clock_tz_offset_h {
         for clock_hour in 6..=18 {
             let curve = crate::dial::clock_time_curve(&flat, clock_hour as f64, tz, 2026);
-            let pts: Vec<String> = curve
-                .iter()
-                .filter(|(du, dv, _)| du.abs() < 2.2 && dv.abs() < 2.2)
-                .map(|(du, dv, _)| format!("{},{}", fmt(px(*du)), fmt(py(*dv))))
-                .collect();
-            if pts.len() > 4 {
+            let pts: Vec<_> = curve.iter().map(|p| (p.0, p.1, p.2 as f64)).collect();
+            for run in runs(&pts, 1.0) {
                 s.push_str(&format!(
                     "<polyline points=\"{}\" fill=\"none\" stroke=\"#148f77\" stroke-width=\"0.5\"/>\n",
-                    pts.join(" ")
+                    polyline(&run)
                 ));
-                if let Some((du, dv, _)) = curve.iter().min_by_key(|(_, _, doy)| {
-                    (*doy as i32 - 80).abs()
-                }) {
-                    if du.abs() < 1.6 && dv.abs() < 1.6 {
-                        s.push_str(&format!(
-                            "<text x=\"{}\" y=\"{}\" font-family=\"sans-serif\" font-size=\"4\" font-weight=\"bold\" fill=\"#148f77\" text-anchor=\"middle\">{}</text>\n",
-                            fmt(px(*du)), fmt(py(*dv) - 2.0),
-                            numeral(clock_hour as f64, opts.roman_numerals)
-                        ));
-                    }
-                }
+            }
+            // Label near an equinox, where the loops are best separated.
+            if let Some((du, dv, _)) = curve
+                .iter()
+                .filter(|p| on_plate(p.0, p.1))
+                .min_by_key(|(_, _, doy)| (*doy as i32 - 80).abs())
+            {
+                s.push_str(&format!(
+                    "<text x=\"{}\" y=\"{}\" font-family=\"sans-serif\" font-size=\"4\" font-weight=\"bold\" fill=\"#148f77\" text-anchor=\"middle\">{}</text>\n",
+                    fmt(px(*du)), fmt(py(*dv) - 2.0),
+                    numeral(clock_hour as f64, opts.roman_numerals)
+                ));
             }
         }
     }
@@ -234,69 +273,72 @@ pub fn generate_svg_with_options(cfg: &DialConfig, size_mm: f64, opts: SvgOption
     // Italian (rust) and Babylonian (violet) hour curves: nodus shadow locus
     // at a fixed count of hours from sunset / sunrise.
     if opts.exotic_hours {
-        use crate::dial::{exotic_hour_curve, ExoticHours};
+        use crate::dial::{exotic_hour_curve, ExoticHours, EXOTIC_DECLINATION_STEP_DEG};
         for (kind, hours, color, prefix) in [
             (ExoticHours::Italian, 12..=23, "#b03a2e", "I"),
             (ExoticHours::Babylonian, 1..=14, "#6c3483", "B"),
         ] {
             for hour in hours {
                 let curve = exotic_hour_curve(&flat, kind, hour as f64);
-                let pts: Vec<String> = curve
-                    .iter()
-                    .filter(|(du, dv, _)| du.abs() < 2.2 && dv.abs() < 2.2)
-                    .map(|(du, dv, _)| format!("{},{}", fmt(px(*du)), fmt(py(*dv))))
-                    .collect();
-                if pts.len() > 4 {
+                for run in runs(&curve, EXOTIC_DECLINATION_STEP_DEG * 1.5) {
                     s.push_str(&format!(
                         "<polyline points=\"{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"0.4\" opacity=\"0.75\"/>\n",
-                        pts.join(" "), color
+                        polyline(&run), color
                     ));
-                    if let Some((du, dv, _)) = curve.iter()
-                        .min_by(|a, b| a.2.abs().partial_cmp(&b.2.abs()).unwrap())
-                    {
-                        if du.abs() < 1.6 && dv.abs() < 1.6 {
-                            s.push_str(&format!(
-                                "<text x=\"{}\" y=\"{}\" font-family=\"sans-serif\" font-size=\"3.4\" fill=\"{}\" text-anchor=\"middle\">{}{}</text>\n",
-                                fmt(px(*du)), fmt(py(*dv) - 1.5), color, prefix, hour
-                            ));
-                        }
-                    }
+                }
+                // Label at the June-solstice end, clear of the figure-8s' labels.
+                if let Some((du, dv, _)) = curve
+                    .iter()
+                    .filter(|p| on_plate(p.0, p.1))
+                    .max_by(|a, b| a.2.total_cmp(&b.2))
+                {
+                    s.push_str(&format!(
+                        "<text x=\"{}\" y=\"{}\" font-family=\"sans-serif\" font-size=\"3.4\" fill=\"{}\" text-anchor=\"middle\">{}{}</text>\n",
+                        fmt(px(*du)), fmt(py(*dv) - 1.5), color, prefix, hour
+                    ));
                 }
             }
         }
         s.push_str(&format!(
-            "<text x=\"{}\" y=\"{}\" font-family=\"sans-serif\" font-size=\"3.8\" text-anchor=\"middle\" fill=\"#666\">I = Italian hours from sunset (24 = sunset) · B = Babylonian hours from sunrise</text>\n",
-            fmt(cx), fmt(title_h + size + 4.0)
+            "<text x=\"{}\" y=\"{}\" font-family=\"sans-serif\" font-size=\"3.8\" text-anchor=\"middle\" fill=\"#666\">I = Italian hours from sunset (24 = sunset) · B = Babylonian hours from sunrise · read both with the shadow tip</text>\n",
+            fmt(cx), fmt(title_h + plate_h_mm + 5.5)
         ));
     }
 
     // Half-hour lines (faint, shorter), then hour lines + numerals.
-    for half in 0..=32 {
+    for half in 0..=32usize {
         let hour = 4.0 + half as f64 * 0.5;
         if (hour.fract()).abs() < 1e-9 {
             continue;
         }
+        // Engrave a half-hour only between two engraved hours.
+        let neighbours = &frame.hour_lines[half / 2..=half / 2 + 1];
+        if !neighbours.iter().all(|l| l.engraved()) {
+            continue;
+        }
         if let Some((du, dv)) = painted_line_direction(&flat, hour) {
+            let r = edge(du, dv);
             s.push_str(&format!(
                 "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#bbb\" stroke-width=\"0.3\"/>\n",
-                fmt(px(du * 0.9)), fmt(py(dv * 0.9)), fmt(px(du * 1.52)), fmt(py(dv * 1.52))
+                fmt(px(du * r * 0.55)), fmt(py(dv * r * 0.55)), fmt(px(du * r * 0.92)), fmt(py(dv * r * 0.92))
             ));
         }
     }
     for line in &frame.hour_lines {
-        if !line.valid {
+        if !line.engraved() {
             continue;
         }
         let du = line.direction.dot(frame.u);
         let dv = line.direction.dot(frame.v);
+        let r = edge(du, dv);
         let noon = (line.hour - 12.0).abs() < 1e-9;
         let (stroke, width) = if noon { ("#8a3b2e", 0.9) } else { ("#46341e", 0.5) };
         s.push_str(&format!(
             "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{}\" stroke-width=\"{}\"/>\n",
-            fmt(px(du * 0.14)), fmt(py(dv * 0.14)), fmt(px(du * 1.75)), fmt(py(dv * 1.75)),
+            fmt(px(du * 0.14)), fmt(py(dv * 0.14)), fmt(px(du * r)), fmt(py(dv * r)),
             stroke, width
         ));
-        let r_num = 1.34;
+        let r_num = r - 0.3;
         s.push_str(&format!(
             "<text x=\"{}\" y=\"{}\" font-family=\"sans-serif\" font-size=\"5.5\" {} text-anchor=\"middle\" dominant-baseline=\"middle\" fill=\"#333\">{}</text>\n",
             fmt(px(du * r_num)), fmt(py(dv * r_num)),
@@ -323,12 +365,12 @@ pub fn generate_svg_with_options(cfg: &DialConfig, size_mm: f64, opts: SvgOption
         // North in dial coordinates for the correctly installed frame.
         let n_du = crate::vec3::Vec3::NORTH.dot(frame.u);
         let n_dv = crate::vec3::Vec3::NORTH.dot(frame.v);
-        let (ax, ay) = (px(n_du * 1.78), py(n_dv * 1.78));
+        let (ax, ay) = (px(n_du * 1.65), py(n_dv * 1.65) - 4.0);
         s.push_str(&format!(
             "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#c0392b\" stroke-width=\"0.7\"/>\n\
              <text x=\"{}\" y=\"{}\" font-family=\"sans-serif\" font-size=\"6\" font-weight=\"bold\" fill=\"#c0392b\" text-anchor=\"middle\">N</text>\n",
-            fmt(px(n_du * 1.6)), fmt(py(n_dv * 1.6)), fmt(ax), fmt(ay),
-            fmt(px(n_du * 1.95)), fmt(py(n_dv * 1.95))
+            fmt(px(n_du * 1.65)), fmt(py(n_dv * 1.65)), fmt(ax), fmt(ay),
+            fmt(ax), fmt(ay - 1.2)
         ));
     }
 
@@ -416,10 +458,17 @@ pub fn generate_svg_with_options(cfg: &DialConfig, size_mm: f64, opts: SvgOption
             "Tilt the plate parallel to the equator (normal toward the elevated celestial pole,".into(),
             format!(
                 "{:.1}° from horizontal here); gnomon rod perpendicular through the centre. Reads apparent solar time.",
-                cfg.latitude_deg.abs()
+                90.0 - cfg.latitude_deg.abs()
             ),
         ],
     };
+    let mut instructions = instructions;
+    if frame.correct_gnomon_angle_deg < crate::dial::MIN_STYLE_ANGLE_DEG {
+        instructions = vec![
+            "This plate lies parallel to Earth's axis, so a style through its centre casts no usable".into(),
+            "hour lines and none are engraved. Tilt or turn the plate, or choose an equatorial dial.".into(),
+        ];
+    }
     let mut iy = gy + 15.0;
     for line in &instructions {
         s.push_str(&format!(
@@ -439,9 +488,9 @@ fn generate_analemmatic_svg(cfg: &DialConfig, size_mm: f64, opts: SvgOptions) ->
     let size = size_mm.clamp(60.0, 600.0);
     let scale = (size / 2.0) / 1.65;
     let margin = 18.0;
-    let title_h = 26.0;
+    let title_h = 37.0; // leaves room for the north arrow above the plate
     let footer_h = 62.0;
-    let page_w = size + 2.0 * margin;
+    let page_w = (size + 2.0 * margin).max(MIN_PAGE_W);
     let page_h = title_h + size + footer_h;
     let cx = page_w / 2.0;
     let cy = title_h + size / 2.0;
@@ -480,7 +529,7 @@ fn generate_analemmatic_svg(cfg: &DialConfig, size_mm: f64, opts: SvgOptions) ->
             "<circle cx=\"{}\" cy=\"{}\" r=\"1.6\" fill=\"#46341e\"/>\n",
             fmt(px(du)), fmt(py(dv))
         ));
-        let out = 1.14;
+        let out = 0.88; // inside the ellipse, where the plate always has room
         s.push_str(&format!(
             "<text x=\"{}\" y=\"{}\" font-family=\"sans-serif\" font-size=\"5.5\" {} text-anchor=\"middle\" dominant-baseline=\"middle\" fill=\"#333\">{}</text>\n",
             fmt(px(du * out)), fmt(py(dv * out)),
@@ -502,15 +551,18 @@ fn generate_analemmatic_svg(cfg: &DialConfig, size_mm: f64, opts: SvgOptions) ->
         let d = analemmatic_date_offset(lat, decl);
         s.push_str(&format!(
             "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#7a5a1e\" stroke-width=\"0.5\"/>\n\
-             <text x=\"{}\" y=\"{}\" font-family=\"sans-serif\" font-size=\"3.6\" fill=\"#7a5a1e\">{}</text>\n",
+             <text x=\"{}\" y=\"{}\" font-family=\"sans-serif\" font-size=\"3.6\" text-anchor=\"{}\" fill=\"#7a5a1e\">{}</text>\n",
             fmt(cx - 3.0), fmt(py(d)), fmt(cx + 3.0), fmt(py(d)),
-            fmt(cx + 4.5), fmt(py(d) + 1.2), name
+            // The Sun passes each declination twice a year: first half of the
+            // year to the right of the scale, second half to the left.
+            fmt(if i < 6 { cx + 4.5 } else { cx - 4.5 }), fmt(py(d) + 1.2),
+            if i < 6 { "start" } else { "end" }, name
         ));
     }
     // North arrow
     s.push_str(&format!(
         "<text x=\"{}\" y=\"{}\" font-family=\"sans-serif\" font-size=\"6\" font-weight=\"bold\" fill=\"#c0392b\" text-anchor=\"middle\">N</text>\n",
-        fmt(cx), fmt(py(1.8))
+        fmt(cx), fmt(py(1.65) - 1.5)
     ));
     // Footer: scale bar + instructions
     let fy = title_h + size + 10.0;
@@ -523,8 +575,8 @@ fn generate_analemmatic_svg(cfg: &DialConfig, size_mm: f64, opts: SvgOptions) ->
         fmt(margin), fmt(fy + 7.0), fmt(margin + 48.0), fmt(fy + 7.0)
     ));
     let instructions = [
-        "Lay the plate level with the red N toward true north. Stand upright on today's date mark",
-        "on the centre scale; the direction of your shadow across the ellipse reads apparent solar",
+        "Lay the plate level with the red N toward true north. Stand upright on today's date",
+        "on the centre scale (ticks: 15th of each month); the direction of your shadow across the ellipse reads apparent solar",
         "time. Works best as a garden dial several metres across — scale the print up accordingly.",
     ];
     let mut iy = fy + 16.0;
