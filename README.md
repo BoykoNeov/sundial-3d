@@ -182,3 +182,5 @@ toolchain to `cargo` alone and the ABI explicit.
 - Sunrise/sunset: fixed zenith 90.833 deg, no local horizon or altitude.
 - Indicated time is reported within the painted hours (04:00-20:00
   apparent); outside that it is shown as unreadable rather than guessed.
+
+Live: https://boykoneov.github.io/sundial-3d/
