@@ -475,6 +475,7 @@ function render() {
   syncOutputs(selEval);
   drawMap(selEval.a);
   drawChart();
+  scheduleSave();
 }
 
 /** Everything that is text rather than geometry, for both renderers. */
@@ -733,11 +734,20 @@ function fmtLatLon(d) {
  * source really is a crescent, and in totality there is no shadow at all.
  * By night the same shader runs with the Moon as the lamp. Date B is a cyan
  * ghost. Labels go on the 2D overlay canvas. */
-let gl = null, glPrograms = null, glFailed = false;
+let gl = null, glPrograms = null, glFailed = false, glLost = false;
+
+/* Browsers may take the context away (GPU reset, phone tab in the background).
+ * Draw in 2D meanwhile; everything is rebuilt when the context comes back. */
+glCanvas.addEventListener('webglcontextlost', e => {
+  e.preventDefault(); // without this it is never given back
+  glLost = true; gl = null; glPrograms = null;
+  requestRender();
+});
+glCanvas.addEventListener('webglcontextrestored', () => { glLost = false; requestRender(); });
 
 function glReady() {
   if (gl) return true;
-  if (glFailed) return false;
+  if (glFailed || glLost) return false;
   try {
     gl = glCanvas.getContext('webgl', { antialias: true, preserveDrawingBuffer: true }) ||
          glCanvas.getContext('experimental-webgl');
@@ -748,6 +758,7 @@ function glReady() {
     };
     return true;
   } catch (err) {
+    if (gl && gl.isContextLost()) { gl = null; return false; } // lost midway: not a failure
     console.warn('WebGL unavailable, using the 2D renderer:', err);
     glFailed = true; gl = null;
     const t = $('show-webgl');
@@ -1638,6 +1649,32 @@ function restoreFromHash() {
   return false;
 }
 
+/* The bench is remembered between visits, in the share-link format. A bench
+ * opened from a share link is not, so looking at one never replaces yours. */
+const BENCH_KEY = 'sundial3d.bench';
+const DEFAULT_BENCH = encodeState();
+let fromLink = false, saveTimer = null, savedBench = null;
+function restoreBench() {
+  // "Copy share link" leaves the link in the address bar; the marker tells a
+  // reload of your own bench from someone opening that link.
+  if (!history.state?.ownBench && restoreFromHash()) { fromLink = true; return; }
+  try {
+    const code = localStorage.getItem(BENCH_KEY);
+    if (code && decodeState(code)) return;
+  } catch (err) { /* storage blocked or damaged: use the defaults */ }
+  restoreFromHash();
+}
+function saveBench() {
+  clearTimeout(saveTimer); saveTimer = null;
+  if (!wasm || fromLink) return;
+  const code = tour.snapshot || encodeState(); // never the tour's own scenes
+  if (code === savedBench) return;
+  try { localStorage.setItem(BENCH_KEY, code); savedBench = code; } catch (err) { /* storage blocked or full */ }
+}
+function scheduleSave() {
+  if (!saveTimer) saveTimer = setTimeout(saveBench, 500);
+}
+
 
 /* ---------------- controls ---------------- */
 const $ = id => document.getElementById(id);
@@ -1873,7 +1910,7 @@ function bind() {
   };
   $('share').onclick = async () => {
     const url = location.href.split('#')[0] + '#s=' + encodeState();
-    try { history.replaceState(null, '', url); } catch (err) { /* file:// */ }
+    try { history.replaceState(fromLink ? null : { ownBench: true }, '', url); } catch (err) { /* file:// */ }
     const btn = $('share');
     try {
       await navigator.clipboard.writeText(url);
@@ -1969,8 +2006,16 @@ function bind() {
   // Pasting a share link into the open page only changes the hash.
   window.addEventListener('hashchange', () => {
     setLive(false); stopPlay();
-    if (restoreFromHash()) { syncAll(); render(); }
+    saveBench(); // your own bench, before the link replaces it
+    if (restoreFromHash()) { fromLink = true; syncAll(); render(); }
   });
+  window.addEventListener('pagehide', saveBench);
+  $('reset-bench').onclick = () => {
+    if (!confirm('Replace all dials and settings with the starting scene?')) return;
+    setLive(false); stopPlay();
+    decodeState(DEFAULT_BENCH);
+    syncAll(); render();
+  };
 }
 const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
 
@@ -2240,7 +2285,7 @@ function tourEnd() {
 }
 
 /* ---------------- boot ---------------- */
-restoreFromHash();
+restoreBench();
 bind();
 syncAll();
 window.__sundial = { state, render, encodeState, decodeState, setLive, tourStart, tourEnd, TOUR_STEPS };

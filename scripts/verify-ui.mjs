@@ -80,7 +80,7 @@ for (const id of ['show-sunpath', 'show-analemma', 'show-numerals', 'show-compas
   documentStub.getElementById(id).checked = true;
 
 const sandbox = {
-  console, setInterval, clearInterval, setTimeout, atob, btoa, escape, unescape,
+  console, setInterval, clearInterval, setTimeout, clearTimeout, atob, btoa, escape, unescape,
   document: documentStub,
   navigator: {},
   location: { hash: '', href: 'http://localhost/' },

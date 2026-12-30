@@ -1,0 +1,7 @@
+# Pinned: CI checks that dist/index.html is byte-for-byte what the source
+# builds to. After changing this, run scripts/build-web.sh and commit dist/.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]
+targets = ["wasm32-unknown-unknown"]

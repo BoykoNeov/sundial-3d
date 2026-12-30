@@ -41,6 +41,7 @@ cargo run -- 2026-12-21 12:00 -33.8688 151.2093 11  # Sydney: noon Sun is north
 cargo run -- --svg 42.6977 23.3219 0 200 0 "Sofia" > sofia-plate.svg   # printable plate
 node scripts/verify-wasm.mjs                 # checks the WASM ABI against known values
 node scripts/verify-ui.mjs                   # headless UI smoke test (stub DOM/canvas)
+node scripts/verify-browser.mjs              # dist/ in real Chrome (needs playwright or playwright-core)
 ```
 
 ## What you can do
@@ -97,6 +98,8 @@ node scripts/verify-ui.mjs                   # headless UI smoke test (stub DOM/
 - **Live + place + sharing**: Live mode follows the real Sun in the selected
   dial's timezone; geolocation and a clickable world picker place dials;
   shareable URL encodes the whole bench; PNG snapshot export.
+- **Remembers your bench**: dials and settings are kept in this browser
+  between visits. Opening a share link leaves your saved bench alone.
 - **Readouts**: Sun altitude/azimuth, declination, equation of time, apparent
   solar time vs what the dial actually reads, sunrise/solar noon/sunset, day
   length, and *why* the dial disagrees with the clock (longitude correction +
@@ -104,6 +107,13 @@ node scripts/verify-ui.mjs                   # headless UI smoke test (stub DOM/
 - **Edge cases**: night and Sun-behind-the-face say so instead of drawing a
   fake shadow; polar day/night; southern-hemisphere gnomon leaning south and
   mirrored hour lines; equator and poles don't blow up.
+
+## Continuous integration
+
+`.github/workflows/ci.yml` runs all the checks on every push and pull request,
+and fails if `dist/index.html` is not what the source builds to: run
+`./scripts/build-web.sh` and commit the result with any change to `web/` or the
+core. `rust-toolchain.toml` pins the compiler so that builds are identical.
 
 ## Architecture
 
@@ -132,7 +142,7 @@ web/
   pkg/sundial_core.wasm           Built core (~370 KiB, mostly tzdb)
 scripts/
   build-web.sh / bundle.py        wasm build + single-file bundle
-  verify-wasm.mjs / verify-ui.mjs Headless checks
+  verify-wasm.mjs / verify-ui.mjs / verify-browser.mjs  Headless checks
 dist/index.html                   Single-file build, wasm inlined as base64
 ```
 
