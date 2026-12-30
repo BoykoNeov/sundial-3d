@@ -9,7 +9,7 @@
 //! The manual offset in the UI remains an escape hatch.
 //!
 //! Zone ids are part of the WASM ABI: the first 13 are fixed (the presets in
-//! `web/app.js` use them), the rest follow alphabetically.
+//! `web/js/state.js` use them), the rest follow alphabetically.
 
 /// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
 pub fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
@@ -80,7 +80,10 @@ fn scan_table(zone_id: i32, mut f: impl FnMut(i64, i32, bool, &'static str) -> b
         return;
     };
     let start = crate::tz_data::TZ_TABLE_OFFSETS[table_idx as usize] as usize;
-    let mut r = Reader { bytes: &crate::tz_data::TZ_BLOB[start..], pos: 0 };
+    let mut r = Reader {
+        bytes: &crate::tz_data::TZ_BLOB[start..],
+        pos: 0,
+    };
     let count = r.varint();
     let mut ts = r.zigzag();
     let mut offset = r.zigzag() as i32;
@@ -130,7 +133,12 @@ fn entry_at(zone_id: i32, utc_min: f64) -> Option<Entry> {
         // The first entry also stands for everything before it.
         let in_force = found.is_none() || entry_ts <= ts;
         if in_force {
-            found = Some(Entry { ts: entry_ts, offset_s, dst, abbrev });
+            found = Some(Entry {
+                ts: entry_ts,
+                offset_s,
+                dst,
+                abbrev,
+            });
         }
         in_force
     });
@@ -156,11 +164,15 @@ impl AnnualRule {
     }
 }
 
+/// A change of offset: days after 1 March, weekday, local second of the day,
+/// offset before it, and the entry it leads to.
+type Change = (i64, u32, i64, i32, Entry);
+
 /// Infer the annual rules from the table's last years. None when there is no
 /// weekday-based pattern to repeat (no DST, or Morocco's lunar calendar).
 fn annual_rules(entries: &[Entry]) -> Option<Vec<AnnualRule>> {
     let year_count = PATTERN_YEARS.count();
-    let mut by_year: Vec<Vec<(i64, u32, i64, i32, Entry)>> = vec![Vec::new(); year_count];
+    let mut by_year: Vec<Vec<Change>> = vec![Vec::new(); year_count];
     for pair in entries.windows(2) {
         let (from, into) = (pair[0], pair[1]);
         let local = into.ts + from.offset_s as i64;
@@ -203,7 +215,12 @@ fn annual_rules(entries: &[Entry]) -> Option<Vec<AnnualRule>> {
 fn extrapolated_entry(zone_id: i32, ts: i64) -> Option<Entry> {
     let mut entries = Vec::new();
     scan_table(zone_id, |ts, offset_s, dst, abbrev| {
-        entries.push(Entry { ts, offset_s, dst, abbrev });
+        entries.push(Entry {
+            ts,
+            offset_s,
+            dst,
+            abbrev,
+        });
         true
     });
     let last = *entries.last()?;
@@ -213,7 +230,12 @@ fn extrapolated_entry(zone_id: i32, ts: i64) -> Option<Entry> {
     let (year, _, _) = civil_from_days(ts.div_euclid(86400));
     [year - 1, year, year + 1]
         .into_iter()
-        .flat_map(|y| rules.iter().map(move |r| Entry { ts: r.ts_in(y), ..r.into }))
+        .flat_map(|y| {
+            rules.iter().map(move |r| Entry {
+                ts: r.ts_in(y),
+                ..r.into
+            })
+        })
         .filter(|e| e.ts <= ts)
         .max_by_key(|e| e.ts)
         .or(Some(last))

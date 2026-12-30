@@ -1,4 +1,4 @@
-// Checks of dist/index.html in a real browser: things the stub DOM of
+// Checks of dist/index.html, and that web/ loads, in a real browser: things the stub DOM of
 // verify-ui.mjs cannot see. Needs playwright or playwright-core.
 //   node scripts/verify-browser.mjs        (BROWSER_CHANNEL=chrome: installed Chrome)
 import { createRequire } from 'node:module';
@@ -9,10 +9,16 @@ const require = createRequire(import.meta.url);
 let playwright;
 try { playwright = require('playwright-core'); } catch { playwright = require('playwright'); }
 
-const html = await readFile(new URL('../dist/index.html', import.meta.url));
-const server = createServer((_, res) => res.setHeader('content-type', 'text/html').end(html));
+const types = { html: 'text/html', js: 'text/javascript', css: 'text/css', wasm: 'application/wasm' };
+const server = createServer(async (req, res) => {
+  const { pathname } = new URL(req.url, 'http://x'); // normalised: cannot leave the root
+  try {
+    const body = await readFile(new URL('..' + pathname, import.meta.url));
+    res.setHeader('content-type', types[pathname.split('.').pop()] ?? 'text/plain').end(body);
+  } catch { res.writeHead(404).end(); }
+});
 await new Promise(r => server.listen(0, '127.0.0.1', r));
-const url = `http://127.0.0.1:${server.address().port}/`;
+const origin = `http://127.0.0.1:${server.address().port}`, url = `${origin}/dist/index.html`;
 
 let failures = 0;
 const check = (name, ok, extra = '') => {
@@ -67,6 +73,14 @@ try {
   await page.waitForTimeout(300);
   const after = await glPixels();
   check('context restored: WebGL scene is back', after === before && await glShown(), `(${after} colours)`);
+
+  // --- The development version, as separate modules, does the same.
+  const dev = await context.newPage();
+  dev.on('pageerror', e => errors.push('web/: ' + e.message));
+  await dev.goto(`${origin}/web/index.html`);
+  await ready(dev);
+  check('web/ modules draw the same readout', await dev.innerHTML('#readout') === await page.innerHTML('#readout'));
+  await dev.close();
 
   // --- The bench survives a reload.
   await rename(page, 'Mine');

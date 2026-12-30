@@ -10,7 +10,9 @@
 //! The title is left as `{{TITLE}}` for the caller (web view / CLI) to fill,
 //! which keeps string passing out of the WASM ABI.
 
-use crate::dial::{build_frame, nodus_shadow_dial_coords, painted_line_direction, DialConfig, DialType};
+use crate::dial::{
+    build_frame, nodus_shadow_dial_coords, painted_line_direction, DialConfig, DialType,
+};
 
 fn fmt(x: f64) -> String {
     format!("{x:.2}")
@@ -26,7 +28,8 @@ fn runs(points: &[(f64, f64, f64)], max_step: f64) -> Vec<Vec<(f64, f64)>> {
         if du.abs() >= 2.2 || dv.abs() >= 2.2 {
             continue;
         }
-        if !((t - last).abs() <= max_step) {
+        // The first point always starts a run.
+        if out.is_empty() || (t - last).abs() > max_step {
             out.push(Vec::new());
         }
         out.last_mut().unwrap().push((du, dv));
@@ -166,11 +169,16 @@ pub fn generate_svg_with_options(cfg: &DialConfig, size_mm: f64, opts: SvgOption
     match cfg.dial_type {
         DialType::Vertical => s.push_str(&format!(
             "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"/>",
-            fmt(px(-1.65)), fmt(py(1.25)), fmt(3.3 * scale), fmt(2.5 * scale)
+            fmt(px(-1.65)),
+            fmt(py(1.25)),
+            fmt(3.3 * scale),
+            fmt(2.5 * scale)
         )),
         _ => s.push_str(&format!(
             "<circle cx=\"{}\" cy=\"{}\" r=\"{}\"/>",
-            fmt(cx), fmt(cy), fmt(1.65 * scale)
+            fmt(cx),
+            fmt(cy),
+            fmt(1.65 * scale)
         )),
     }
     s.push_str("</clipPath></defs>\n");
@@ -332,11 +340,19 @@ pub fn generate_svg_with_options(cfg: &DialConfig, size_mm: f64, opts: SvgOption
         let dv = line.direction.dot(frame.v);
         let r = edge(du, dv);
         let noon = (line.hour - 12.0).abs() < 1e-9;
-        let (stroke, width) = if noon { ("#8a3b2e", 0.9) } else { ("#46341e", 0.5) };
+        let (stroke, width) = if noon {
+            ("#8a3b2e", 0.9)
+        } else {
+            ("#46341e", 0.5)
+        };
         s.push_str(&format!(
             "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{}\" stroke-width=\"{}\"/>\n",
-            fmt(px(du * 0.14)), fmt(py(dv * 0.14)), fmt(px(du * r)), fmt(py(dv * r)),
-            stroke, width
+            fmt(px(du * 0.14)),
+            fmt(py(dv * 0.14)),
+            fmt(px(du * r)),
+            fmt(py(dv * r)),
+            stroke,
+            width
         ));
         let r_num = r - 0.3;
         s.push_str(&format!(
@@ -352,14 +368,18 @@ pub fn generate_svg_with_options(cfg: &DialConfig, size_mm: f64, opts: SvgOption
     let base_dv = frame.gnomon_base_point.dot(frame.v);
     s.push_str(&format!(
         "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#7a5a1e\" stroke-width=\"1.1\"/>\n",
-        fmt(cx), fmt(cy), fmt(px(base_du)), fmt(py(base_dv))
+        fmt(cx),
+        fmt(cy),
+        fmt(px(base_du)),
+        fmt(py(base_dv))
     ));
     s.push_str("</g>\n");
 
     // Centre mark + north arrow (horizontal dials: align to true north).
     s.push_str(&format!(
         "<circle cx=\"{}\" cy=\"{}\" r=\"1.1\" fill=\"#333\"/>\n",
-        fmt(cx), fmt(cy)
+        fmt(cx),
+        fmt(cy)
     ));
     if cfg.dial_type == DialType::Horizontal {
         // North in dial coordinates for the correctly installed frame.
@@ -527,7 +547,8 @@ fn generate_analemmatic_svg(cfg: &DialConfig, size_mm: f64, opts: SvgOptions) ->
         let (du, dv) = analemmatic_hour_point(lat, h as f64);
         s.push_str(&format!(
             "<circle cx=\"{}\" cy=\"{}\" r=\"1.6\" fill=\"#46341e\"/>\n",
-            fmt(px(du)), fmt(py(dv))
+            fmt(px(du)),
+            fmt(py(dv))
         ));
         let out = 0.88; // inside the ellipse, where the plate always has room
         s.push_str(&format!(
@@ -542,9 +563,14 @@ fn generate_analemmatic_svg(cfg: &DialConfig, size_mm: f64, opts: SvgOptions) ->
     let d_max = analemmatic_date_offset(lat, 23.44);
     s.push_str(&format!(
         "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"#7a5a1e\" stroke-width=\"1\"/>\n",
-        fmt(cx), fmt(py(d_min)), fmt(cx), fmt(py(d_max))
+        fmt(cx),
+        fmt(py(d_min)),
+        fmt(cx),
+        fmt(py(d_max))
     ));
-    let months = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+    let months = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
     for (i, name) in months.iter().enumerate() {
         let jd = crate::solar::julian_day(2026, (i + 1) as u32, 15, 12.0);
         let decl = crate::solar::solar_coordinates(jd).declination_deg;

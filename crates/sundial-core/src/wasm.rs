@@ -1,30 +1,13 @@
 //! Raw WebAssembly ABI — no wasm-bindgen, no JS glue generator. The web view
 //! instantiates the module, calls an export, then reads f64s out of the
-//! shared buffer. Layout (indices into the buffer) is mirrored in
-//! `web/app.js` as the `F` constants; keep the two in sync.
-//!
-//! `sundial_evaluate` fills:
-//!   0 declination_deg        1 equation_of_time_min   2 hour_angle_deg
-//!   3 altitude_deg           4 azimuth_deg            5 apparent_solar_time_h
-//!   6 mean_solar_time_h      7 sunrise_clock_min      8 sunset_clock_min
-//!   9 solar_noon_clock_min  10 day_length_min        11 polar (-1/0/+1)
-//!  12..14 sun vector ENU    15 shadow_valid           16 sun_above_horizon
-//!  17 sun_in_front          18 shadow_angle_deg      19 shadow_length
-//!  20 indicated_time_h      21 gnomon_angle_deg      22 correct_gnomon_angle
-//!  23..25 u                 26..28 v                 29..31 normal
-//!  32..34 style             35..37 polar_axis        38..40 gnomon_base_point
-//!  41..43 gnomon_tip        44..46 base_shadow       47..49 tip_shadow
-//!  50 hour_line_count       then per line, from 51, stride 5:
-//!     hour, angle_from_noon_deg, engraved, direction_u, direction_v
-//!     (direction in dial coordinates, so the view can draw the ray as
-//!      centre + r*(du*u + dv*v) in world space)
-//! 136 apparent altitude   137 refraction
-//! `sundial_moon` fills 140.. (see there); one call does not disturb the other.
+//! shared buffer. Its layout is defined in `layout.rs`, which the web view
+//! reads through `sundial_layout`.
 
 use crate::dial::{evaluate, DialConfig, DialType};
+use crate::layout::{self, BUFFER_LEN};
 use crate::solar::PolarState;
+use crate::vec3::Vec3;
 
-const BUFFER_LEN: usize = 160; // 51 + 17*5 hour lines, then apparent altitude + refraction
 static mut BUFFER: [f64; BUFFER_LEN] = [0.0; BUFFER_LEN];
 
 #[no_mangle]
@@ -36,6 +19,24 @@ pub extern "C" fn sundial_buffer_ptr() -> *mut f64 {
 #[no_mangle]
 pub extern "C" fn sundial_buffer_len() -> usize {
     BUFFER_LEN
+}
+
+fn put_vec(b: &mut [f64; BUFFER_LEN], at: usize, v: Vec3) {
+    b[at] = v.x;
+    b[at + 1] = v.y;
+    b[at + 2] = v.z;
+}
+
+/// Writes the buffer layout as JSON into the SVG buffer; returns its length.
+#[no_mangle]
+pub extern "C" fn sundial_layout() -> usize {
+    let json = layout::to_json();
+    // SAFETY: single-threaded wasm; JS copies the bytes out immediately.
+    unsafe {
+        let buf = &mut *core::ptr::addr_of_mut!(SVG_BUFFER);
+        buf[..json.len()].copy_from_slice(json.as_bytes());
+    }
+    json.len()
 }
 
 /// gnomon_override_deg: NaN means "correct for the latitude".
@@ -78,64 +79,57 @@ pub extern "C" fn sundial_evaluate(
     let f = &ev.frame;
     let sh = &ev.shadow;
     // SAFETY: see sundial_buffer_ptr.
-    let b = unsafe { &mut *(&raw mut BUFFER) };
-    b[0] = s.declination_deg;
-    b[1] = s.equation_of_time_min;
-    b[2] = s.hour_angle_deg;
-    b[3] = s.altitude_deg;
-    b[4] = s.azimuth_deg;
-    b[5] = s.apparent_solar_time_h;
-    b[6] = s.mean_solar_time_h;
-    b[7] = s.sunrise_clock_min;
-    b[8] = s.sunset_clock_min;
-    b[9] = s.solar_noon_clock_min;
-    b[10] = s.day_length_min;
-    b[11] = match s.polar {
+    let b = unsafe { &mut *core::ptr::addr_of_mut!(BUFFER) };
+    b[layout::DECLINATION_DEG] = s.declination_deg;
+    b[layout::EQUATION_OF_TIME_MIN] = s.equation_of_time_min;
+    b[layout::HOUR_ANGLE_DEG] = s.hour_angle_deg;
+    b[layout::ALTITUDE_DEG] = s.altitude_deg;
+    b[layout::AZIMUTH_DEG] = s.azimuth_deg;
+    b[layout::APPARENT_SOLAR_TIME_H] = s.apparent_solar_time_h;
+    b[layout::MEAN_SOLAR_TIME_H] = s.mean_solar_time_h;
+    b[layout::SUNRISE_CLOCK_MIN] = s.sunrise_clock_min;
+    b[layout::SUNSET_CLOCK_MIN] = s.sunset_clock_min;
+    b[layout::SOLAR_NOON_CLOCK_MIN] = s.solar_noon_clock_min;
+    b[layout::DAY_LENGTH_MIN] = s.day_length_min;
+    b[layout::POLAR] = match s.polar {
         PolarState::PolarNight => -1.0,
         PolarState::Normal => 0.0,
         PolarState::PolarDay => 1.0,
     };
-    b[12] = s.sun_vector.x;
-    b[13] = s.sun_vector.y;
-    b[14] = s.sun_vector.z;
-    b[15] = sh.valid as i32 as f64;
-    b[16] = sh.sun_above_horizon as i32 as f64;
-    b[17] = sh.sun_in_front_of_face as i32 as f64;
-    b[18] = sh.angle_from_noon_deg;
-    b[19] = sh.length;
-    b[20] = sh.indicated_solar_time_h;
-    b[21] = f.gnomon_angle_deg;
-    b[22] = f.correct_gnomon_angle_deg;
-    let vecs = [
-        f.u,
-        f.v,
-        f.normal,
-        f.style,
-        f.polar_axis,
-        f.gnomon_base_point,
-        f.gnomon_tip,
-        sh.base_shadow,
-        sh.tip_shadow,
-    ];
-    for (i, v) in vecs.iter().enumerate() {
-        b[23 + i * 3] = v.x;
-        b[24 + i * 3] = v.y;
-        b[25 + i * 3] = v.z;
-    }
-    b[50] = f.hour_lines.len() as f64;
-    b[136] = s.apparent_altitude_deg;
-    b[137] = s.refraction_deg;
+    put_vec(b, layout::SUN, s.sun_vector);
+    b[layout::SHADOW_VALID] = sh.valid as i32 as f64;
+    b[layout::SUN_ABOVE_HORIZON] = sh.sun_above_horizon as i32 as f64;
+    b[layout::SUN_IN_FRONT] = sh.sun_in_front_of_face as i32 as f64;
+    b[layout::SHADOW_ANGLE_DEG] = sh.angle_from_noon_deg;
+    b[layout::SHADOW_LENGTH] = sh.length;
+    b[layout::INDICATED_TIME_H] = sh.indicated_solar_time_h;
+    b[layout::GNOMON_ANGLE_DEG] = f.gnomon_angle_deg;
+    b[layout::CORRECT_GNOMON_ANGLE_DEG] = f.correct_gnomon_angle_deg;
+    put_vec(b, layout::U, f.u);
+    put_vec(b, layout::V, f.v);
+    put_vec(b, layout::NORMAL, f.normal);
+    put_vec(b, layout::STYLE, f.style);
+    put_vec(b, layout::POLAR_AXIS, f.polar_axis);
+    put_vec(b, layout::GNOMON_BASE_POINT, f.gnomon_base_point);
+    put_vec(b, layout::GNOMON_TIP, f.gnomon_tip);
+    put_vec(b, layout::BASE_SHADOW, sh.base_shadow);
+    put_vec(b, layout::TIP_SHADOW, sh.tip_shadow);
+    b[layout::HOUR_LINE_COUNT] = f.hour_lines.len() as f64;
+    b[layout::APPARENT_ALTITUDE_DEG] = s.apparent_altitude_deg;
+    b[layout::REFRACTION_DEG] = s.refraction_deg;
     for (i, line) in f.hour_lines.iter().enumerate() {
-        let o = 51 + i * 5;
-        b[o] = line.hour;
-        b[o + 1] = line.angle_from_noon_deg;
-        b[o + 2] = line.engraved() as i32 as f64;
-        b[o + 3] = line.direction.dot(f.u);
-        b[o + 4] = line.direction.dot(f.v);
+        let at = layout::HOUR_LINES + i * layout::HOUR_LINE.len();
+        b[at..at + layout::HOUR_LINE.len()].copy_from_slice(&[
+            line.hour,
+            line.angle_from_noon_deg,
+            line.engraved() as i32 as f64,
+            line.direction.dot(f.u),
+            line.direction.dot(f.v),
+        ]);
     }
 }
 
-/// DST-aware timezone lookup (see tz.rs; zone ids mirror ZONES in app.js).
+/// DST-aware timezone lookup (see tz.rs; the first zone ids are used by PRESETS in web/js/state.js).
 #[no_mangle]
 pub extern "C" fn sundial_tz_offset(
     zone_id: i32,
@@ -340,45 +334,44 @@ pub extern "C" fn sundial_exotic_curve(
 }
 
 // --- Moon + eclipse ---------------------------------------------------------
-/// Fills buffer[140..] with moon/eclipse values (see F in app.js).
+/// Fills the moon and eclipse fields of the shared buffer.
 #[no_mangle]
 pub extern "C" fn sundial_moon(jd_utc: f64, lat_deg: f64, lon_deg: f64) {
     let m = crate::moon::moon_position(jd_utc, lat_deg, lon_deg);
     let e = crate::moon::eclipse_circumstances(jd_utc, lat_deg, lon_deg);
     // SAFETY: single-threaded wasm.
     let b = unsafe { &mut *core::ptr::addr_of_mut!(BUFFER) };
-    b[140] = m.altitude_deg;
-    b[141] = m.azimuth_deg;
-    b[142] = m.illumination;
-    b[143] = m.age_days;
-    b[144] = m.correction_h;
-    b[145] = m.classic_correction_h;
-    b[146] = m.moon_dial_reading_h;
-    b[147] = m.vector.x;
-    b[148] = m.vector.y;
-    b[149] = m.vector.z;
-    b[150] = m.distance_km;
-    b[151] = e.separation_deg;
-    b[152] = e.obscuration;
-    b[153] = e.magnitude;
-    b[154] = match e.kind {
+    b[layout::MOON_ALTITUDE_DEG] = m.altitude_deg;
+    b[layout::MOON_AZIMUTH_DEG] = m.azimuth_deg;
+    b[layout::MOON_ILLUMINATION] = m.illumination;
+    b[layout::MOON_AGE_DAYS] = m.age_days;
+    b[layout::MOON_CORRECTION_H] = m.correction_h;
+    b[layout::MOON_CLASSIC_CORRECTION_H] = m.classic_correction_h;
+    b[layout::MOON_DIAL_READING_H] = m.moon_dial_reading_h;
+    put_vec(b, layout::MOON_VECTOR, m.vector);
+    b[layout::MOON_DISTANCE_KM] = m.distance_km;
+    b[layout::ECLIPSE_SEPARATION_DEG] = e.separation_deg;
+    b[layout::ECLIPSE_OBSCURATION] = e.obscuration;
+    b[layout::ECLIPSE_MAGNITUDE] = e.magnitude;
+    b[layout::ECLIPSE_KIND] = match e.kind {
         crate::moon::EclipseKind::None => 0.0,
         crate::moon::EclipseKind::Partial => 1.0,
         crate::moon::EclipseKind::Total => 2.0,
         crate::moon::EclipseKind::Annular => 3.0,
     };
-    b[155] = e.sun_radius_deg;
-    b[156] = e.moon_radius_deg;
+    b[layout::SUN_RADIUS_DEG] = e.sun_radius_deg;
+    b[layout::MOON_RADIUS_DEG] = e.moon_radius_deg;
 }
 
-/// JD of next eclipse maximum at a place, or NaN. Obscuration in buffer[152].
+/// JD of next eclipse maximum at a place, or NaN. Its obscuration goes
+/// in the shared buffer.
 #[no_mangle]
 pub extern "C" fn sundial_next_eclipse(jd_start: f64, lat_deg: f64, lon_deg: f64) -> f64 {
     match crate::moon::next_eclipse(jd_start, lat_deg, lon_deg) {
         Some((jd, obsc)) => {
             // SAFETY: single-threaded wasm.
             let b = unsafe { &mut *core::ptr::addr_of_mut!(BUFFER) };
-            b[152] = obsc;
+            b[layout::ECLIPSE_OBSCURATION] = obsc;
             jd
         }
         None => f64::NAN,

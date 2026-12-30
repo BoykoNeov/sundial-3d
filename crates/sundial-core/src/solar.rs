@@ -22,10 +22,21 @@ pub fn norm180(deg: f64) -> f64 {
 pub fn delta_t_seconds(jd: f64) -> f64 {
     let year = 2000.0 + (jd - 2451545.0) / 365.25;
     const ANCHORS: [(f64, f64); 15] = [
-        (1800.0, 13.7), (1850.0, 7.1), (1900.0, -2.7), (1920.0, 21.2),
-        (1940.0, 24.3), (1960.0, 33.2), (1980.0, 50.5), (1990.0, 56.9),
-        (2000.0, 63.8), (2010.0, 66.1), (2020.0, 69.4), (2030.0, 72.0),
-        (2040.0, 79.0), (2050.0, 93.0), (2100.0, 202.0),
+        (1800.0, 13.7),
+        (1850.0, 7.1),
+        (1900.0, -2.7),
+        (1920.0, 21.2),
+        (1940.0, 24.3),
+        (1960.0, 33.2),
+        (1980.0, 50.5),
+        (1990.0, 56.9),
+        (2000.0, 63.8),
+        (2010.0, 66.1),
+        (2020.0, 69.4),
+        (2030.0, 72.0),
+        (2040.0, 79.0),
+        (2050.0, 93.0),
+        (2100.0, 202.0),
     ];
     if year <= ANCHORS[0].0 {
         return ANCHORS[0].1;
@@ -49,7 +60,10 @@ pub fn refraction_deg(altitude_deg: f64) -> f64 {
     if altitude_deg < -1.0 {
         return 0.0;
     }
-    let arcmin = 1.02 / (altitude_deg + 10.3 / (altitude_deg + 5.11)).to_radians().tan();
+    let arcmin = 1.02
+        / (altitude_deg + 10.3 / (altitude_deg + 5.11))
+            .to_radians()
+            .tan();
     (arcmin / 60.0).max(0.0) // the fit dips just below zero at the zenith
 }
 
@@ -58,8 +72,7 @@ pub fn refraction_deg(altitude_deg: f64) -> f64 {
 pub fn julian_day(year: i32, month: u32, day: u32, hour_utc: f64) -> f64 {
     // Fliegel & Van Flandern integer algorithm.
     let (y, m) = (year as i64, month as i64);
-    let jdn = (1461 * (y + 4800 + (m - 14) / 12)) / 4
-        + (367 * (m - 2 - 12 * ((m - 14) / 12))) / 12
+    let jdn = (1461 * (y + 4800 + (m - 14) / 12)) / 4 + (367 * (m - 2 - 12 * ((m - 14) / 12))) / 12
         - (3 * ((y + 4900 + (m - 14) / 12) / 100)) / 4
         + day as i64
         - 32075;
@@ -95,28 +108,28 @@ pub fn solar_coordinates(jd: f64) -> SolarCoordinates {
     let true_long = l0 + centre;
     let true_anomaly = m + centre;
     // Earth-Sun distance, AU (for aberration).
-    let radius_au = 1.000001018 * (1.0 - e * e)
-        / (1.0 + e * true_anomaly.to_radians().cos());
+    let radius_au = 1.000001018 * (1.0 - e * e) / (1.0 + e * true_anomaly.to_radians().cos());
     // Nutation, main terms (Meeus ch. 22, arcseconds -> degrees).
     let omega = (125.04 - 1934.136 * t).to_radians(); // Moon's ascending node
     let l_sun = l0.to_radians();
     let l_moon = (218.3165 + 481267.8813 * t).to_radians();
-    let d_psi = (-17.20 * omega.sin() - 1.32 * (2.0 * l_sun).sin()
-        - 0.23 * (2.0 * l_moon).sin() + 0.21 * (2.0 * omega).sin())
+    let d_psi = (-17.20 * omega.sin() - 1.32 * (2.0 * l_sun).sin() - 0.23 * (2.0 * l_moon).sin()
+        + 0.21 * (2.0 * omega).sin())
         / 3600.0;
-    let d_eps = (9.20 * omega.cos() + 0.57 * (2.0 * l_sun).cos()
-        + 0.10 * (2.0 * l_moon).cos() - 0.09 * (2.0 * omega).cos())
+    let d_eps = (9.20 * omega.cos() + 0.57 * (2.0 * l_sun).cos() + 0.10 * (2.0 * l_moon).cos()
+        - 0.09 * (2.0 * omega).cos())
         / 3600.0;
     // Apparent longitude: true + nutation - aberration (20.4898"/R).
     let lambda = true_long + d_psi - 20.4898 / (3600.0 * radius_au);
-    let eps0 = 23.0
-        + (26.0 + (21.448 - t * (46.815 + t * (0.00059 - t * 0.001813))) / 60.0) / 60.0;
+    let eps0 = 23.0 + (26.0 + (21.448 - t * (46.815 + t * (0.00059 - t * 0.001813))) / 60.0) / 60.0;
     let eps = eps0 + d_eps;
     let lambda_r = lambda.to_radians();
     let eps_r = eps.to_radians();
     let decl = (eps_r.sin() * lambda_r.sin()).asin().to_degrees();
     let right_ascension = norm360(
-        (eps_r.cos() * lambda_r.sin()).atan2(lambda_r.cos()).to_degrees(),
+        (eps_r.cos() * lambda_r.sin())
+            .atan2(lambda_r.cos())
+            .to_degrees(),
     );
     // Equation of time from mean longitude vs apparent right ascension
     // (Meeus 28.1), minutes. +16 in November, -14 in February.
@@ -236,8 +249,8 @@ pub fn solar_position(jd: f64, lat_deg: f64, lon_deg: f64, tz_offset_h: f64) -> 
 /// disc). `Err` carries the polar state when the Sun does not cross it.
 fn rise_set_hour_angle(lat_deg: f64, decl_deg: f64) -> Result<f64, PolarState> {
     let (lat, decl) = (lat_deg.to_radians(), decl_deg.to_radians());
-    let cos_h0 = (90.833_f64.to_radians().cos() - lat.sin() * decl.sin())
-        / (lat.cos() * decl.cos());
+    let cos_h0 =
+        (90.833_f64.to_radians().cos() - lat.sin() * decl.sin()) / (lat.cos() * decl.cos());
     if cos_h0 < -1.0 {
         Err(PolarState::PolarDay)
     } else if cos_h0 > 1.0 {
@@ -249,8 +262,12 @@ fn rise_set_hour_angle(lat_deg: f64, decl_deg: f64) -> Result<f64, PolarState> {
 
 /// (solar noon, sunrise, sunset, day length, polar state) for the civil date
 /// the clock shows at `jd`, in clock minutes from that date's midnight.
-fn day_events(jd: f64, lat_deg: f64, lon_deg: f64, tz_offset_h: f64)
-    -> (f64, f64, f64, f64, PolarState) {
+fn day_events(
+    jd: f64,
+    lat_deg: f64,
+    lon_deg: f64,
+    tz_offset_h: f64,
+) -> (f64, f64, f64, f64, PolarState) {
     let clock_min = (jd + 0.5 + tz_offset_h / 24.0).rem_euclid(1.0) * 1440.0;
     let jd_midnight = jd - clock_min / 1440.0;
     let coords_at = |minute: f64| solar_coordinates(jd_midnight + minute / 1440.0);
@@ -264,7 +281,11 @@ fn day_events(jd: f64, lat_deg: f64, lon_deg: f64, tz_offset_h: f64)
     let h0 = match rise_set_hour_angle(lat_deg, coords_at(noon).declination_deg) {
         Ok(h0) => h0,
         Err(state) => {
-            let length = if state == PolarState::PolarDay { 1440.0 } else { 0.0 };
+            let length = if state == PolarState::PolarDay {
+                1440.0
+            } else {
+                0.0
+            };
             return (noon, f64::NAN, f64::NAN, length, state);
         }
     };
@@ -274,7 +295,9 @@ fn day_events(jd: f64, lat_deg: f64, lon_deg: f64, tz_offset_h: f64)
         let mut minute = noon + sign * 4.0 * h0;
         for _ in 0..4 {
             let c = coords_at(minute);
-            let Ok(h) = rise_set_hour_angle(lat_deg, c.declination_deg) else { break };
+            let Ok(h) = rise_set_hour_angle(lat_deg, c.declination_deg) else {
+                break;
+            };
             let drift = norm180((transit(c.equation_of_time_min) - noon) / 4.0) * 4.0;
             minute = noon + drift + sign * 4.0 * h;
         }

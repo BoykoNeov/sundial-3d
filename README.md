@@ -35,7 +35,7 @@ rustup target add wasm32-unknown-unknown
 Native core — tests and a CLI demo:
 
 ```sh
-cargo test                                   # 39 reference-value tests
+cargo test                                   # 40 reference-value tests
 cargo run -- 2026-06-21 15:00 42.6977 23.3219 3     # date time lat lon utc-offset
 cargo run -- 2026-12-21 12:00 -33.8688 151.2093 11  # Sydney: noon Sun is north
 cargo run -- --svg 42.6977 23.3219 0 200 0 "Sofia" > sofia-plate.svg   # printable plate
@@ -130,15 +130,23 @@ crates/sundial-core/
   src/svg.rs     Printable plate generation (true mm size)
   src/vec3.rs    ENU vectors (x east, y north, z up)
   src/wasm.rs    Raw extern "C" ABI: one evaluate() call fills a shared
-                 f64 buffer (layout documented there, mirrored in app.js)
+                 f64 buffer
+  src/layout.rs  Layout of that buffer, defined once; the page reads it from
+                 the module at start-up
   src/main.rs    CLI demo
   tests/         Reference values: solstice declination, equation-of-time
                  extremes, Madrid/Sydney noon altitude, closed-form hour
                  lines, "a correct dial reads apparent solar time" across
                  dial types/dates/hemispheres, misalignment error, …
 web/
-  index.html, style.css, app.js   Input, readouts, WebGL renderer with
-                                  penumbra shadow shader + 2D fallback (no deps)
+  index.html, style.css           The page
+  js/main.js                      Start-up; plain ES modules, no dependencies
+  js/core.js                      Loads the wasm and wraps its raw ABI
+  js/state.js, share.js           The bench; share links and saving
+  js/scene.js, render.js          Camera and geometry shared by the renderers
+  js/webgl.js, shaders.js         Renderer with penumbra shadow shader
+  js/render2d.js                  2D canvas fallback
+  js/controls.js, stage.js, …     Sidebar, mouse/touch, readout, chart, map, tour
   pkg/sundial_core.wasm           Built core (~370 KiB, mostly tzdb)
 scripts/
   build-web.sh / bundle.py        wasm build + single-file bundle

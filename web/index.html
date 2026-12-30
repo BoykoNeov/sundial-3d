@@ -222,6 +222,12 @@
       <button id="tour-next" type="button">Next →</button>
     </div>
   </div>
-<script src="app.js"></script>
+<script>
+window.addEventListener('error', e => {
+  const el = document.getElementById('wasm-status');
+  if (el) el.textContent = '⚠ ' + (e.message || 'script error');
+});
+</script>
+<script type="module" src="js/main.js"></script>
 </body>
 </html>

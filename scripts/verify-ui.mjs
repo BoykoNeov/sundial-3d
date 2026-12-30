@@ -1,5 +1,5 @@
-// Headless UI smoke test: stubs the DOM/canvas, loads web/app.js with the
-// real .wasm, and asserts the scene draws and the readout fills in.
+// Headless UI smoke test: stubs the DOM/canvas, runs the script of
+// dist/index.html with the real .wasm, and asserts the scene draws and the readout fills in.
 //   node scripts/verify-ui.mjs
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -8,7 +8,8 @@ import vm from 'node:vm';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const wasmB64 = (await readFile(join(root, 'web/pkg/sundial_core.wasm'))).toString('base64');
-const appJs = await readFile(join(root, 'web/app.js'), 'utf8');
+const appJs = (await readFile(join(root, 'dist/index.html'), 'utf8'))
+  .split('<script>').at(-1).split('</script>')[0];
 
 const drawCalls = { fill: 0, stroke: 0, fillText: 0, arc: 0, texts: [] };
 const ctxStub = new Proxy({}, {
@@ -167,12 +168,21 @@ if (hook) {
 }
 // Every element the script looks up must exist in the page.
 {
-  const { readFileSync } = await import('node:fs');
+  const { readFileSync, readdirSync } = await import('node:fs');
   const read = f => readFileSync(new URL(`../web/${f}`, import.meta.url), 'utf8');
+  const scripts = readdirSync(new URL('../web/js', import.meta.url)).map(f => read(`js/${f}`)).join('\n');
   const ids = new Set([...read('index.html').matchAll(/\bid="([^"]+)"/g)].map(m => m[1]));
-  const used = [...read('app.js').matchAll(/(?:\$|getElementById)\('([\w-]+)'\)/g)].map(m => m[1]);
+  const used = [...scripts.matchAll(/(?:\$|getElementById)\('([\w-]+)'\)/g)].map(m => m[1]);
   check(`page has every id the script uses: ${used.filter(i => !ids.has(i)).join() || 'ok'}`,
         used.every(i => ids.has(i)));
+  // Every shared-buffer field the script reads must exist in the core's layout.
+  const { instance: { exports: core } } = await WebAssembly.instantiate(Buffer.from(wasmB64, 'base64'));
+  const length = core.sundial_layout(); // first: the call may grow, and so replace, the memory
+  const { fields, hourLine } = JSON.parse(
+    Buffer.from(core.memory.buffer, core.sundial_svg_ptr(), length).toString());
+  const reads = o => [...scripts.matchAll(new RegExp(`\\b${o}\\.(\\w+)`, 'g'))].map(m => m[1]);
+  const missing = [...reads('F').filter(n => !(n in fields)), ...reads('H').filter(n => !hourLine.includes(n))];
+  check(`core has every field the script reads: ${missing.join() || 'ok'}`, reads('F').length > 40 && !missing.length);
 }
 // Names from a share link are data, never markup.
 {

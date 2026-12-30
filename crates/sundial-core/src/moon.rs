@@ -5,7 +5,8 @@
 //! moon-dial correction.
 
 use crate::solar::{
-    delta_t_seconds, norm180, norm360, refraction_deg, solar_coordinates, solar_position, sun_vector,
+    delta_t_seconds, norm180, norm360, refraction_deg, solar_coordinates, solar_position,
+    sun_vector,
 };
 use crate::vec3::Vec3;
 
@@ -47,8 +48,7 @@ pub struct MoonPosition {
 pub fn gmst_deg(jd_utc: f64) -> f64 {
     let t = (jd_utc - 2451545.0) / 36525.0;
     norm360(
-        280.46061837 + 360.98564736629 * (jd_utc - 2451545.0)
-            + 0.000387933 * t * t
+        280.46061837 + 360.98564736629 * (jd_utc - 2451545.0) + 0.000387933 * t * t
             - t * t * t / 38710000.0,
     )
 }
@@ -56,41 +56,100 @@ pub fn gmst_deg(jd_utc: f64) -> f64 {
 /// Meeus table 47.A: multiples of (D, M, M', F), then the longitude sine
 /// coefficient (1e-6 deg) and the distance cosine coefficient (1e-3 km).
 const LONGITUDE_DISTANCE_TERMS: &[([i8; 4], i32, i32)] = &[
-    ([0, 0, 1, 0], 6288774, -20905355), ([2, 0, -1, 0], 1274027, -3699111),
-    ([2, 0, 0, 0], 658314, -2955968), ([0, 0, 2, 0], 213618, -569925),
-    ([0, 1, 0, 0], -185116, 48888), ([0, 0, 0, 2], -114332, -3149),
-    ([2, 0, -2, 0], 58793, 246158), ([2, -1, -1, 0], 57066, -152138),
-    ([2, 0, 1, 0], 53322, -170733), ([2, -1, 0, 0], 45758, -204586),
-    ([0, 1, -1, 0], -40923, -129620), ([1, 0, 0, 0], -34720, 108743),
-    ([0, 1, 1, 0], -30383, 104755), ([2, 0, 0, -2], 15327, 10321), ([0, 0, 1, 2], -12528, 0),
-    ([0, 0, 1, -2], 10980, 79661), ([4, 0, -1, 0], 10675, -34782),
-    ([0, 0, 3, 0], 10034, -23210), ([4, 0, -2, 0], 8548, -21636), ([2, 1, -1, 0], -7888, 24208),
-    ([2, 1, 0, 0], -6766, 30824), ([1, 0, -1, 0], -5163, -8379), ([1, 1, 0, 0], 4987, -16675),
-    ([2, -1, 1, 0], 4036, -12831), ([2, 0, 2, 0], 3994, -10445), ([4, 0, 0, 0], 3861, -11650),
-    ([2, 0, -3, 0], 3665, 14403), ([0, 1, -2, 0], -2689, -7003), ([2, 0, -1, 2], -2602, 0),
-    ([2, -1, -2, 0], 2390, 10056), ([1, 0, 1, 0], -2348, 6322), ([2, -2, 0, 0], 2236, -9884),
-    ([0, 1, 2, 0], -2120, 5751), ([0, 2, 0, 0], -2069, 0), ([2, -2, -1, 0], 2048, -4950),
-    ([2, 0, 1, -2], -1773, 4130), ([2, 0, 0, 2], -1595, 0), ([4, -1, -1, 0], 1215, -3958),
-    ([0, 0, 2, 2], -1110, 0), ([3, 0, -1, 0], -892, 3258), ([2, 1, 1, 0], -810, 2616),
-    ([4, -1, -2, 0], 759, -1897), ([0, 2, -1, 0], -713, -2117), ([2, 2, -1, 0], -700, 2354),
-    ([2, 1, -2, 0], 691, 0), ([2, -1, 0, -2], 596, 0), ([4, 0, 1, 0], 549, -1423),
-    ([0, 0, 4, 0], 537, -1117), ([4, -1, 0, 0], 520, -1571), ([1, 0, -2, 0], -487, -1739),
-    ([0, 0, 2, -2], -381, -4421), ([2, 0, -1, -2], 0, 8752),
+    ([0, 0, 1, 0], 6288774, -20905355),
+    ([2, 0, -1, 0], 1274027, -3699111),
+    ([2, 0, 0, 0], 658314, -2955968),
+    ([0, 0, 2, 0], 213618, -569925),
+    ([0, 1, 0, 0], -185116, 48888),
+    ([0, 0, 0, 2], -114332, -3149),
+    ([2, 0, -2, 0], 58793, 246158),
+    ([2, -1, -1, 0], 57066, -152138),
+    ([2, 0, 1, 0], 53322, -170733),
+    ([2, -1, 0, 0], 45758, -204586),
+    ([0, 1, -1, 0], -40923, -129620),
+    ([1, 0, 0, 0], -34720, 108743),
+    ([0, 1, 1, 0], -30383, 104755),
+    ([2, 0, 0, -2], 15327, 10321),
+    ([0, 0, 1, 2], -12528, 0),
+    ([0, 0, 1, -2], 10980, 79661),
+    ([4, 0, -1, 0], 10675, -34782),
+    ([0, 0, 3, 0], 10034, -23210),
+    ([4, 0, -2, 0], 8548, -21636),
+    ([2, 1, -1, 0], -7888, 24208),
+    ([2, 1, 0, 0], -6766, 30824),
+    ([1, 0, -1, 0], -5163, -8379),
+    ([1, 1, 0, 0], 4987, -16675),
+    ([2, -1, 1, 0], 4036, -12831),
+    ([2, 0, 2, 0], 3994, -10445),
+    ([4, 0, 0, 0], 3861, -11650),
+    ([2, 0, -3, 0], 3665, 14403),
+    ([0, 1, -2, 0], -2689, -7003),
+    ([2, 0, -1, 2], -2602, 0),
+    ([2, -1, -2, 0], 2390, 10056),
+    ([1, 0, 1, 0], -2348, 6322),
+    ([2, -2, 0, 0], 2236, -9884),
+    ([0, 1, 2, 0], -2120, 5751),
+    ([0, 2, 0, 0], -2069, 0),
+    ([2, -2, -1, 0], 2048, -4950),
+    ([2, 0, 1, -2], -1773, 4130),
+    ([2, 0, 0, 2], -1595, 0),
+    ([4, -1, -1, 0], 1215, -3958),
+    ([0, 0, 2, 2], -1110, 0),
+    ([3, 0, -1, 0], -892, 3258),
+    ([2, 1, 1, 0], -810, 2616),
+    ([4, -1, -2, 0], 759, -1897),
+    ([0, 2, -1, 0], -713, -2117),
+    ([2, 2, -1, 0], -700, 2354),
+    ([2, 1, -2, 0], 691, 0),
+    ([2, -1, 0, -2], 596, 0),
+    ([4, 0, 1, 0], 549, -1423),
+    ([0, 0, 4, 0], 537, -1117),
+    ([4, -1, 0, 0], 520, -1571),
+    ([1, 0, -2, 0], -487, -1739),
+    ([0, 0, 2, -2], -381, -4421),
+    ([2, 0, -1, -2], 0, 8752),
 ];
 
 /// Meeus table 47.B: multiples of (D, M, M', F), latitude sine coefficient.
 const LATITUDE_TERMS: &[([i8; 4], i32)] = &[
-    ([0, 0, 0, 1], 5128122), ([0, 0, 1, 1], 280602), ([0, 0, 1, -1], 277693),
-    ([2, 0, 0, -1], 173237), ([2, 0, -1, 1], 55413), ([2, 0, -1, -1], 46271),
-    ([2, 0, 0, 1], 32573), ([0, 0, 2, 1], 17198), ([2, 0, 1, -1], 9266), ([0, 0, 2, -1], 8822),
-    ([2, -1, 0, -1], 8216), ([2, 0, -2, -1], 4324), ([2, 0, 1, 1], 4200),
-    ([2, 1, 0, -1], -3359), ([2, -1, -1, 1], 2463), ([2, -1, 0, 1], 2211),
-    ([2, -1, -1, -1], 2065), ([0, 1, -1, -1], -1870), ([4, 0, -1, -1], 1828),
-    ([0, 1, 0, 1], -1794), ([0, 0, 0, 3], -1749), ([0, 1, -1, 1], -1565), ([1, 0, 0, 1], -1491),
-    ([0, 1, 1, 1], -1475), ([0, 1, 1, -1], -1410), ([0, 1, 0, -1], -1344),
-    ([1, 0, 0, -1], -1335), ([0, 0, 3, 1], 1107), ([4, 0, 0, -1], 1021), ([4, 0, -1, 1], 833),
-    ([0, 0, 1, -3], 777), ([4, 0, -2, 1], 671), ([2, 0, 0, -3], 607), ([2, 0, 2, -1], 596),
-    ([2, -1, 1, -1], 491), ([2, 0, -2, 1], -451), ([0, 0, 3, -1], 439), ([2, 0, 2, 1], 422),
+    ([0, 0, 0, 1], 5128122),
+    ([0, 0, 1, 1], 280602),
+    ([0, 0, 1, -1], 277693),
+    ([2, 0, 0, -1], 173237),
+    ([2, 0, -1, 1], 55413),
+    ([2, 0, -1, -1], 46271),
+    ([2, 0, 0, 1], 32573),
+    ([0, 0, 2, 1], 17198),
+    ([2, 0, 1, -1], 9266),
+    ([0, 0, 2, -1], 8822),
+    ([2, -1, 0, -1], 8216),
+    ([2, 0, -2, -1], 4324),
+    ([2, 0, 1, 1], 4200),
+    ([2, 1, 0, -1], -3359),
+    ([2, -1, -1, 1], 2463),
+    ([2, -1, 0, 1], 2211),
+    ([2, -1, -1, -1], 2065),
+    ([0, 1, -1, -1], -1870),
+    ([4, 0, -1, -1], 1828),
+    ([0, 1, 0, 1], -1794),
+    ([0, 0, 0, 3], -1749),
+    ([0, 1, -1, 1], -1565),
+    ([1, 0, 0, 1], -1491),
+    ([0, 1, 1, 1], -1475),
+    ([0, 1, 1, -1], -1410),
+    ([0, 1, 0, -1], -1344),
+    ([1, 0, 0, -1], -1335),
+    ([0, 0, 3, 1], 1107),
+    ([4, 0, 0, -1], 1021),
+    ([4, 0, -1, 1], 833),
+    ([0, 0, 1, -3], 777),
+    ([4, 0, -2, 1], 671),
+    ([2, 0, 0, -3], 607),
+    ([2, 0, 2, -1], 596),
+    ([2, -1, 1, -1], 491),
+    ([2, 0, -2, 1], -451),
+    ([0, 0, 3, -1], 439),
+    ([2, 0, 2, 1], 422),
     ([2, 0, -3, -1], 421),
 ];
 
@@ -106,8 +165,7 @@ pub fn moon_position(jd_utc: f64, lat_deg: f64, lon_deg: f64) -> MoonPosition {
     let e = 1.0 - 0.002516 * t - 0.0000074 * t * t;
     let s = |deg: f64| deg.to_radians().sin();
     let argument = |k: &[i8; 4]| {
-        (k[0] as f64 * d + k[1] as f64 * m + k[2] as f64 * m_prime + k[3] as f64 * f)
-            .to_radians()
+        (k[0] as f64 * d + k[1] as f64 * m + k[2] as f64 * m_prime + k[3] as f64 * f).to_radians()
     };
     // Terms in the Sun's anomaly shrink with Earth's orbital eccentricity.
     let ecc = |k: &[i8; 4]| e.powi(k[1].unsigned_abs() as i32);
@@ -126,8 +184,12 @@ pub fn moon_position(jd_utc: f64, lat_deg: f64, lon_deg: f64) -> MoonPosition {
     for (k, b) in LATITUDE_TERMS {
         sigma_b += *b as f64 * ecc(k) * argument(k).sin();
     }
-    sigma_b += -2235.0 * s(l_prime) + 382.0 * s(a3) + 175.0 * s(a1 - f)
-        + 175.0 * s(a1 + f) + 127.0 * s(l_prime - m_prime) - 115.0 * s(l_prime + m_prime);
+    sigma_b += -2235.0 * s(l_prime)
+        + 382.0 * s(a3)
+        + 175.0 * s(a1 - f)
+        + 175.0 * s(a1 + f)
+        + 127.0 * s(l_prime - m_prime)
+        - 115.0 * s(l_prime + m_prime);
 
     let sun = solar_coordinates(jd_utc);
     let lambda = norm360(l_prime + sigma_l * 1e-6 + sun.nutation_longitude_deg);
@@ -147,7 +209,11 @@ pub fn moon_position(jd_utc: f64, lat_deg: f64, lon_deg: f64) -> MoonPosition {
 
     // Sun RA for elongation/correction.
     let sun_lambda = sun.ecliptic_longitude_deg.to_radians();
-    let sun_ra = norm360((eps.cos() * sun_lambda.sin()).atan2(sun_lambda.cos()).to_degrees());
+    let sun_ra = norm360(
+        (eps.cos() * sun_lambda.sin())
+            .atan2(sun_lambda.cos())
+            .to_degrees(),
+    );
     let elongation = norm360(lambda - sun.ecliptic_longitude_deg);
     // k = (1 - cos psi)/2 with psi the true Sun-Moon angle: 0 at new, 1 at full.
     let illumination = (1.0 - bet.cos() * elongation.to_radians().cos()) / 2.0;
@@ -164,8 +230,7 @@ pub fn moon_position(jd_utc: f64, lat_deg: f64, lon_deg: f64) -> MoonPosition {
     let rho_cos = u.cos();
     let sin_pi = 6378.14 / distance_km;
     let (h_r, dec_r) = (hour_angle.to_radians(), dec.to_radians());
-    let d_alpha = (-rho_cos * sin_pi * h_r.sin())
-        .atan2(dec_r.cos() - rho_cos * sin_pi * h_r.cos());
+    let d_alpha = (-rho_cos * sin_pi * h_r.sin()).atan2(dec_r.cos() - rho_cos * sin_pi * h_r.cos());
     let dec_topo = ((dec_r.sin() - rho_sin * sin_pi) * d_alpha.cos())
         .atan2(dec_r.cos() - rho_cos * sin_pi * h_r.cos())
         .to_degrees();
@@ -242,16 +307,20 @@ fn obscuration(sep: f64, r_sun: f64, r_moon: f64) -> f64 {
         return (r_moon / r_sun).powi(2).min(1.0);
     }
     let d = sep;
-    let a1 = r_sun * r_sun
+    let a1 = r_sun
+        * r_sun
         * ((d * d + r_sun * r_sun - r_moon * r_moon) / (2.0 * d * r_sun))
             .clamp(-1.0, 1.0)
             .acos();
-    let a2 = r_moon * r_moon
+    let a2 = r_moon
+        * r_moon
         * ((d * d + r_moon * r_moon - r_sun * r_sun) / (2.0 * d * r_moon))
             .clamp(-1.0, 1.0)
             .acos();
     let a3 = 0.5
-        * ((-d + r_sun + r_moon) * (d + r_sun - r_moon) * (d - r_sun + r_moon)
+        * ((-d + r_sun + r_moon)
+            * (d + r_sun - r_moon)
+            * (d - r_sun + r_moon)
             * (d + r_sun + r_moon))
             .max(0.0)
             .sqrt();
@@ -261,8 +330,9 @@ fn obscuration(sep: f64, r_sun: f64, r_moon: f64) -> f64 {
 pub fn eclipse_circumstances(jd_utc: f64, lat_deg: f64, lon_deg: f64) -> EclipseCircumstances {
     let sun = solar_coordinates(jd_utc);
     let moon = moon_position(jd_utc, lat_deg, lon_deg);
-    let sun_hour_angle =
-        norm180(((jd_utc + 0.5).fract() * 1440.0 + sun.equation_of_time_min) / 4.0 + lon_deg - 180.0);
+    let sun_hour_angle = norm180(
+        ((jd_utc + 0.5).fract() * 1440.0 + sun.equation_of_time_min) / 4.0 + lon_deg - 180.0,
+    );
     // Both directions geometric: refraction lifts two bodies this close
     // together equally, so applying it to only one would fake a separation of
     // up to half a degree. The Sun's own parallax (8.8") just lowers it.
@@ -327,8 +397,7 @@ pub fn next_eclipse(jd_start: f64, lat_deg: f64, lon_deg: f64) -> Option<(f64, f
     const HALF_WINDOW: f64 = 4.0 / 24.0; // an eclipse is over anywhere by then
     const STEP: f64 = 2.0 / 1440.0;
     // Start from the latest new moon whose window can still reach jd_start.
-    let mut guess = jd_start - HALF_WINDOW
-        + norm360(-elongation(jd_start - HALF_WINDOW)) / RATE;
+    let mut guess = jd_start - HALF_WINDOW + norm360(-elongation(jd_start - HALF_WINDOW)) / RATE;
     if guess - 29.0 > jd_start - HALF_WINDOW {
         guess -= 29.530_588_67; // elongation wrapped just past conjunction
     }
@@ -339,7 +408,11 @@ pub fn next_eclipse(jd_start: f64, lat_deg: f64, lon_deg: f64) -> Option<(f64, f
         }
         guess = conjunction + 29.530_588_67;
         // No eclipse anywhere on Earth beyond |latitude| ~1.6 deg.
-        if moon_position(conjunction, lat_deg, lon_deg).ecliptic_latitude_deg.abs() > 1.65 {
+        if moon_position(conjunction, lat_deg, lon_deg)
+            .ecliptic_latitude_deg
+            .abs()
+            > 1.65
+        {
             continue;
         }
         let mut best = (conjunction, 0.0);
@@ -371,7 +444,10 @@ pub fn next_eclipse(jd_start: f64, lat_deg: f64, lon_deg: f64) -> Option<(f64, f
                 }
             }
         }
-        return Some((best.0, eclipse_circumstances(best.0, lat_deg, lon_deg).obscuration));
+        return Some((
+            best.0,
+            eclipse_circumstances(best.0, lat_deg, lon_deg).obscuration,
+        ));
     }
     None
 }
