@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sundial 3D — Rust core, WebAssembly view</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <div>
+    <h1>Sundial 3D</h1>
+    <p>Real solar geometry from a Rust core, compiled to WebAssembly. Place dials anywhere,
+       orient them badly on purpose, and compare shadows between dates.</p>
+  </div>
+  <div id="wasm-status" class="status">loading Rust core…</div>
+</header>
+
+<main>
+  <section class="stage-wrap">
+    <div class="stage">
+      <canvas id="glscene"></canvas>
+      <canvas id="scene"></canvas>
+      <div class="stage-tools">
+        <button id="play-day" type="button">▶ Play day</button>
+        <button id="play-year" type="button">▶ Play year</button>
+        <button id="view-reset" type="button">Reset view</button>
+        <button id="view-top" type="button">Top view</button>
+        <button id="tour" type="button">▶ Guided tour</button>
+        <button id="live" type="button">● Live</button>
+        <button id="share" type="button">Copy share link</button>
+        <button id="png" type="button">PNG snapshot</button>
+        <button id="next-eclipse" type="button">Find next eclipse here</button>
+        <button id="eclipse-2027" type="button">☀ Eclipse 2 Aug 2027: Madrid vs Tarifa</button>
+      </div>
+      <div class="stage-hint">drag to orbit · scroll / pinch to zoom</div>
+    </div>
+
+    <div class="timebar">
+      <label>Date A <input type="date" id="date-a" value="2026-06-21"></label>
+      <label class="compare-toggle"><input type="checkbox" id="compare" checked> compare</label>
+      <label>Date B <input type="date" id="date-b" value="2026-12-21"></label>
+      <label class="clock">Clock <span id="clock-label">12:00</span>
+        <input type="range" id="clock" min="0" max="1439" step="1" value="720">
+      </label>
+    </div>
+    <p class="note">Same local clock time on both dates, at each dial's own timezone offset.
+      <span class="swatch a"></span> shadow A&nbsp; <span class="swatch b"></span> shadow B (ghost)</p>
+
+    <div id="readout" class="readout"></div>
+
+    <div class="chart-box">
+      <label>Year chart (selected dial)
+        <select id="chart-metric">
+          <option value="eot">Equation of time (min)</option>
+          <option value="daylen">Day length (hours)</option>
+          <option value="error">Reading error at current clock time (min)</option>
+          <option value="noon">Solar noon (clock time)</option>
+          <option value="decl">Solar declination (°)</option>
+        </select></label>
+      <canvas id="chart" width="920" height="300"></canvas>
+    </div>
+  </section>
+
+  <aside class="controls">
+    <fieldset>
+      <legend>Dials on the bench</legend>
+      <div id="dial-list" class="dial-list"></div>
+      <div class="row">
+        <select id="add-preset"></select>
+        <button id="add-dial" type="button">+ Add dial</button>
+        <button id="remove-dial" type="button">Remove selected</button>
+      </div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Selected dial — place</legend>
+      <label>Name <input type="text" id="f-name"></label>
+      <label>Preset <select id="f-preset"></select></label>
+      <div class="grid3">
+        <label>Latitude ° <input type="number" id="f-lat" min="-90" max="90" step="0.0001"></label>
+        <label>Longitude °E <input type="number" id="f-lon" min="-180" max="180" step="0.0001"></label>
+        <label>Manual UTC offset h <input type="number" id="f-tz" min="-12" max="14" step="0.25"></label>
+      </div>
+      <label>Timezone (DST-aware, from the Rust core)
+        <select id="f-zone"></select></label>
+      <p class="small" id="tz-effective"></p>
+      <label>World picker — click to place the selected dial
+        <canvas id="map" width="640" height="320"></canvas></label>
+      <div class="row">
+        <button id="geolocate" type="button">📍 Use my location</button>
+        <span class="small" id="place-status"></span>
+      </div>
+      <label>Dial type
+        <select id="f-type">
+          <option value="0">Horizontal (garden dial)</option>
+          <option value="1">Vertical (wall dial)</option>
+          <option value="2">Equatorial (armillary-style)</option>
+          <option value="3">Analemmatic (human dial)</option>
+          <option value="4">Inclining / reclining plane</option>
+        </select>
+      </label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Orientation — break it and watch the reading drift</legend>
+      <label>Azimuth rotation <output id="o-azimuth"></output>
+        <input type="range" id="f-azimuth" min="-180" max="180" step="0.5"></label>
+      <label>Wall declination (vertical only) <output id="o-wall"></output>
+        <input type="range" id="f-wall" min="-180" max="180" step="0.5"></label>
+      <label>Plane azimuth (inclining only) <output id="o-plane-az"></output>
+        <input type="range" id="f-plane-az" min="0" max="360" step="1" value="180"></label>
+      <label>Plane tilt from horizontal (inclining only) <output id="o-plane-tilt"></output>
+        <input type="range" id="f-plane-tilt" min="0" max="90" step="1" value="45"></label>
+      <label>Mounting tilt <output id="o-tilt"></output>
+        <input type="range" id="f-tilt" min="-45" max="45" step="0.5"></label>
+      <label>Magnetic declination offset <output id="o-magnetic"></output>
+        <input type="range" id="f-magnetic" min="-30" max="30" step="0.1"></label>
+      <label class="check"><input type="checkbox" id="f-gnomon-lock" checked>
+        Gnomon angle correct for latitude <span id="gnomon-correct" class="muted"></span></label>
+      <label>Gnomon angle override <output id="o-gnomon"></output>
+        <input type="range" id="f-gnomon" min="0" max="90" step="0.5"></label>
+      <button id="align" type="button">Re-align perfectly (true north, level)</button>
+    </fieldset>
+
+    <fieldset>
+      <legend>Show</legend>
+      <label class="check"><input type="checkbox" id="show-sunpath" checked> Sun-path arc (date A)</label>
+      <label class="check"><input type="checkbox" id="show-analemma" checked> Analemma of nodus shadow (selected dial, same clock time all year)</label>
+      <label class="check"><input type="checkbox" id="show-numerals" checked> Hour numerals</label>
+      <label class="check"><input type="checkbox" id="show-compass" checked> Compass rose / true north</label>
+      <label class="check"><input type="checkbox" id="show-labels" checked> Labels</label>
+      <label class="check"><input type="checkbox" id="show-moon" checked> Moon + moonlight shadow</label>
+      <label class="check"><input type="checkbox" id="show-exotic"> Italian + Babylonian hour curves (selected dial)</label>
+      <label class="check"><input type="checkbox" id="show-clockcurves"> Clock-time figure-8 curves (selected dial)</label>
+      <label>Clock curves assume
+        <select id="clock-basis">
+          <option value="std">Standard time</option>
+          <option value="dst">Daylight time (+1h)</option>
+        </select></label>
+      <label class="check"><input type="checkbox" id="show-webgl" checked> WebGL renderer (real shading + penumbra; off = 2D fallback)</label>
+      <label>Penumbra — Sun disc size <output id="o-penumbra"></output>
+        <input type="range" id="f-penumbra" min="1" max="20" step="0.5" value="1"></label>
+      <p class="small">1× is physical: the Sun is a 0.53° disc, so at dial scale the
+        shadow edge is almost sharp. Crank it up to see the penumbra the shader computes.</p>
+    </fieldset>
+
+    <fieldset>
+      <legend>Moon dial correction</legend>
+      <p class="small">Read the shadow by moonlight, then add: age in days × 48 minutes
+      (classic table). The readout shows the exact correction too.</p>
+      <div id="moon-table" class="small"></div>
+    </fieldset>
+    <fieldset>
+      <legend>Printable plate (SVG)</legend>
+      <div class="row">
+        <label style="flex:1">Plate size mm
+          <input type="number" id="f-svg-size" min="60" max="600" step="10" value="200"></label>
+        <button id="download-svg" type="button">Download SVG plate</button>
+      </div>
+      <label class="check"><input type="checkbox" id="svg-roman"> Roman numerals</label>
+      <label class="check"><input type="checkbox" id="svg-zodiac"> Zodiac date curves</label>
+      <label class="check"><input type="checkbox" id="svg-exotic"> Italian + Babylonian hour curves</label>
+      <label class="check"><input type="checkbox" id="svg-clock" checked> Clock-time figure-8 curves</label>
+      <p class="small">True print size with scale bar, hour/half-hour lines, solstice +
+        equinox date curves, and a gnomon cutting template. Generated by the Rust core for a
+        correctly installed dial at the selected place/type (wall declination kept;
+        azimuth/tilt/magnetic sabotage ignored).</p>
+    </fieldset>
+
+    <fieldset>
+      <legend>Reading the dial</legend>
+      <p class="small">The style's shadow edge tells <em>apparent solar time</em>, not clock time.
+      The gap is the equation of time plus your longitude's offset from the timezone meridian —
+      both are in the readout under the scene. The nodus (tip) shadow also moves with the date,
+      which is what the analemma traces.</p>
+    </fieldset>
+  </aside>
+</main>
+
+<footer>Rust core: Meeus low-precision solar coordinates · exact dial geometry · no JS astronomy —
+  every number on this page comes out of the WebAssembly module.</footer>
+
+<script src="app.js"></script>
+<div id="tour-card" class="tour-card" hidden>
+    <div id="tour-title" class="tour-title"></div>
+    <p id="tour-body"></p>
+    <div class="tour-buttons">
+      <button id="tour-skip" type="button">Skip tour</button>
+      <span class="tour-spacer"></span>
+      <button id="tour-prev" type="button">← Back</button>
+      <button id="tour-next" type="button">Next →</button>
+    </div>
+  </div>
+</body>
+</html>

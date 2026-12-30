@@ -1,0 +1,11 @@
+[package]
+name = "sundial-core"
+version = "0.1.0"
+edition = "2021"
+description = "Solar position, sundial geometry and shadow projection. No dependencies; compiles to WebAssembly."
+license = "MIT OR Apache-2.0"
+
+[lib]
+# rlib for native use/tests, cdylib so `cargo build --target wasm32-unknown-unknown`
+# produces a .wasm the web view loads directly (raw extern \"C\" ABI, no wasm-bindgen).
+crate-type = ["rlib", "cdylib"]

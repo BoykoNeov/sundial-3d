@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["crates/sundial-core"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+# Keep the .wasm small; panics in the core are bugs, not control flow.
+panic = "abort"
