@@ -105,6 +105,10 @@ node scripts/verify-browser.mjs              # dist/ in real Chrome (needs playw
   shareable URL encodes the whole bench; PNG snapshot export.
 - **Remembers your bench**: dials and settings are kept in this browser
   between visits. Opening a share link leaves your saved bench alone.
+- **Offline**: open the live page once and it keeps working without a signal;
+  install it from the browser menu ("Add to Home Screen" / "Install app") to
+  have it as an app. It checks for a new version whenever it starts online, and
+  offers a reload when there is one.
 - **Readouts**: Sun altitude/azimuth, declination, equation of time, apparent
   solar time vs what the dial actually reads, sunrise/solar noon/sunset, day
   length, and *why* the dial disagrees with the clock (longitude correction +
@@ -158,6 +162,7 @@ scripts/
   build-web.sh / bundle.py        wasm build + single-file bundle
   verify-wasm.mjs / verify-ui.mjs / verify-browser.mjs  Headless checks
 dist/index.html                   Single-file build, wasm inlined as base64
+sw.js, manifest.webmanifest, icons/  Offline copy and installation of dist/
 ```
 
 No wasm-bindgen/wasm-pack: the core is a plain `cdylib` for

@@ -5,6 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sundial 3D</title>
 <meta name="description" content="Place sundials anywhere on Earth, misalign them on purpose, and see what they read.">
+<meta name="theme-color" content="#14161c">
+<link rel="manifest" href="../manifest.webmanifest">
+<link rel="icon" href="../icons/icon-192.png">
+<link rel="apple-touch-icon" href="../icons/icon-180.png">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -15,6 +19,7 @@
        their shadows between dates.</p>
   </div>
   <div class="header-tools">
+    <button id="update" type="button" hidden>New version: reload</button>
     <button id="tour" type="button" class="primary">▶ Guided tour</button>
     <button id="share" type="button">Copy share link</button>
     <button id="png" type="button">PNG snapshot</button>
@@ -223,6 +228,17 @@
       The gap is the equation of time plus your longitude's offset from the timezone meridian —
       both are explained in the readout under the scene. The nodus (tip) shadow also moves with the date,
       which is what the analemma traces.</p>
+    </div>
+    </details>
+
+    <details class="panel">
+      <summary>Use it offline</summary>
+      <div class="panel-body">
+      <p class="small" id="offline-status" role="status">Checking…</p>
+      <button id="install" type="button" hidden>Install on this device</button>
+      <p class="small">To keep it as an app on a phone, choose “Add to Home Screen” (iPhone: in Safari's Share
+        menu) or “Install app” (Android: in the browser menu). Everything works without a signal.</p>
+      <p class="small">On an iPhone the app starts with its own bench, separate from the one in Safari.</p>
     </div>
     </details>
   </aside>

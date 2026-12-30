@@ -5,6 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sundial 3D</title>
 <meta name="description" content="Place sundials anywhere on Earth, misalign them on purpose, and see what they read.">
+<meta name="theme-color" content="#14161c">
+<link rel="manifest" href="../manifest.webmanifest">
+<link rel="icon" href="../icons/icon-192.png">
+<link rel="apple-touch-icon" href="../icons/icon-180.png">
 <style>
 :root {
   --bg: #14161c; --panel: #1e212b; --panel2: #262b38; --text: #ece7db;
@@ -186,6 +190,7 @@ button.live-on { border-color: #e85d4f; color: #ffb59a; }
        their shadows between dates.</p>
   </div>
   <div class="header-tools">
+    <button id="update" type="button" hidden>New version: reload</button>
     <button id="tour" type="button" class="primary">▶ Guided tour</button>
     <button id="share" type="button">Copy share link</button>
     <button id="png" type="button">PNG snapshot</button>
@@ -394,6 +399,17 @@ button.live-on { border-color: #e85d4f; color: #ffb59a; }
       The gap is the equation of time plus your longitude's offset from the timezone meridian —
       both are explained in the readout under the scene. The nodus (tip) shadow also moves with the date,
       which is what the analemma traces.</p>
+    </div>
+    </details>
+
+    <details class="panel">
+      <summary>Use it offline</summary>
+      <div class="panel-body">
+      <p class="small" id="offline-status" role="status">Checking…</p>
+      <button id="install" type="button" hidden>Install on this device</button>
+      <p class="small">To keep it as an app on a phone, choose “Add to Home Screen” (iPhone: in Safari's Share
+        menu) or “Install app” (Android: in the browser menu). Everything works without a signal.</p>
+      <p class="small">On an iPhone the app starts with its own bench, separate from the one in Safari.</p>
     </div>
     </details>
   </aside>
@@ -2997,6 +3013,41 @@ function bindDownloads() {
   };
 }
 
+// ---- offline.js ----
+/* Offline use: registers the service worker (sw.js in the site root) for the
+ * published page, says when it is ready, and offers installation. */
+
+async function bindOffline() {
+  const say = text => { $('offline-status').textContent = text; };
+  // Browsers that can install the page themselves say so with this event.
+  let installer = null;
+  window.addEventListener('beforeinstallprompt', e => {
+    e.preventDefault();
+    installer = e; $('install').hidden = false;
+  });
+  window.addEventListener('appinstalled', () => { $('install').hidden = true; });
+  $('install').onclick = () => { $('install').hidden = true; installer.prompt(); };
+  $('update').onclick = () => location.reload();
+
+  // The separate files of web/ are for development: never kept.
+  if (!window.__WASM_BASE64) { say('Not in the development version.'); return; }
+  if (!navigator.serviceWorker || location.protocol === 'file:') {
+    say('Opened as a file, this page works offline as it is. Only the published page can be installed.');
+    return;
+  }
+  navigator.serviceWorker.addEventListener('message', e => {
+    if (e.data === 'updated') $('update').hidden = false;
+  });
+  try {
+    await navigator.serviceWorker.register('../sw.js');
+    const { active } = await navigator.serviceWorker.ready;
+    say('Ready: this page now opens without a connection.');
+    active.postMessage('check');
+  } catch (err) {
+    say('Could not be stored for offline use in this browser.');
+  }
+}
+
 // ---- main.js ----
 /* Start-up. */
 
@@ -3011,6 +3062,7 @@ bindStage();
 bindShare();
 bindDownloads();
 bindTour();
+bindOffline();
 syncAll();
 window.__sundial = { state, render, encodeState, decodeState, setLive, tourStart, tourEnd, TOUR_STEPS };
 // Classic moon-dial correction table: add age * 48 minutes.

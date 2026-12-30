@@ -10,10 +10,13 @@ let playwright;
 try { playwright = require('playwright-core'); } catch { playwright = require('playwright'); }
 
 const types = { html: 'text/html', js: 'text/javascript', css: 'text/css', wasm: 'application/wasm' };
+let down = false, release = body => body; // the offline checks switch these
 const server = createServer(async (req, res) => {
+  if (down) { req.socket.destroy(); return; }
   const { pathname } = new URL(req.url, 'http://x'); // normalised: cannot leave the root
   try {
-    const body = await readFile(new URL('..' + pathname, import.meta.url));
+    let body = await readFile(new URL('..' + pathname, import.meta.url));
+    if (pathname === '/dist/index.html') body = release(body.toString());
     res.setHeader('content-type', types[pathname.split('.').pop()] ?? 'text/plain').end(body);
   } catch { res.writeHead(404).end(); }
 });
@@ -160,6 +163,47 @@ try {
   page = await open();
   await settle(page);
   check('blocked storage is harmless', await names(page) === 'Sofia,Sydney');
+  await page.close();
+
+  // --- Offline: a fresh visitor, then no server, then a new release.
+  const phone = await browser.newContext({ viewport: { width: 390, height: 800 } });
+  page = await phone.newPage();
+  page.on('pageerror', e => errors.push('offline: ' + e.message));
+  await page.goto(url);
+  await page.waitForFunction(() => document.getElementById('offline-status').textContent.startsWith('Ready'));
+  await rename(page, 'Garden');
+  await page.close();
+  const manifest = await (await fetch(`${origin}/manifest.webmanifest`)).json();
+  const icons = await Promise.all(manifest.icons.map(i => fetch(`${origin}/${i.src}`)));
+  check('manifest and its icons exist', manifest.start_url === 'dist/index.html' && icons.every(r => r.ok));
+  down = true;
+  page = await phone.newPage();
+  page.on('pageerror', e => errors.push('offline: ' + e.message));
+  await page.goto(url);
+  await ready(page);
+  check('opens offline, with the bench', await names(page) === 'Garden,Sydney');
+  await page.goto('about:blank');
+  await page.goto(`${origin}/${link}`); // the site's entry page, with a share link
+  await page.waitForURL('**/dist/index.html#s=*');
+  await ready(page);
+  check('share link through the entry page opens offline', await names(page) === 'Theirs,Sydney');
+  check('no update offered while offline', await page.locator('#update').isHidden());
+  await page.goto('about:blank');
+  down = false;
+  release = () => '<title>Hotel Wi-Fi login</title>';
+  await page.goto(url);
+  await ready(page);
+  await settle(page);
+  check('a login page is not taken for a release', await page.locator('#update').isHidden());
+  release = body => body.replace('<h1>Sundial 3D</h1>', '<h1>Sundial 4D</h1>');
+  await page.goto('about:blank');
+  await page.goto(url);
+  await page.locator('#update').waitFor(); // still the old page, now offering the new one
+  const old = await page.textContent('h1');
+  await page.click('#update');
+  await page.waitForFunction(() => document.querySelector('h1')?.textContent === 'Sundial 4D');
+  await ready(page);
+  check('a release is offered, then opens on reload', old === 'Sundial 3D' && await names(page) === 'Garden,Sydney');
   check('no script errors', !errors.length, errors.join(' | '));
 } finally {
   await browser.close();

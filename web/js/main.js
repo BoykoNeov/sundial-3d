@@ -12,6 +12,7 @@ import { bindControls, syncAll, syncControls } from './controls.js';
 import { bindEclipses } from './eclipses.js';
 import { bindStage } from './stage.js';
 import { bindDownloads } from './downloads.js';
+import { bindOffline } from './offline.js';
 import { TOUR_STEPS, bindTour, tourEnd, tourStart } from './tour.js';
 
 restoreBench();
@@ -25,6 +26,7 @@ bindStage();
 bindShare();
 bindDownloads();
 bindTour();
+bindOffline();
 syncAll();
 window.__sundial = { state, render, encodeState, decodeState, setLive, tourStart, tourEnd, TOUR_STEPS };
 // Classic moon-dial correction table: add age * 48 minutes.
