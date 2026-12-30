@@ -1,3 +1,7 @@
+window.addEventListener('error', e => {
+  const el = document.getElementById('wasm-status');
+  if (el) el.textContent = '⚠ ' + (e.message || 'script error');
+});
 'use strict';
 /* Sundial 3D web view.
  * All astronomy/geometry comes from the Rust core (WebAssembly, raw ABI —
@@ -85,6 +89,7 @@ async function loadWasm() {
     if (!resp.ok) throw new Error('could not fetch pkg/sundial_core.wasm — run scripts/build-web.sh');
     bytes = await resp.arrayBuffer();
   }
+  document.getElementById('wasm-status').textContent = 'compiling Rust core…';
   const { instance } = await WebAssembly.instantiate(bytes, {});
   wasm = instance.exports;
   document.getElementById('wasm-status').textContent =
