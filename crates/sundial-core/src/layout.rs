@@ -9,6 +9,9 @@ pub const HOUR_LINE: [&str; 5] = ["hour", "angle", "engraved", "du", "dv"];
 /// The dials paint 04:00-20:00.
 pub const MAX_HOUR_LINES: usize = 17;
 
+/// Periods of sun reported for a day; the total always counts them all.
+pub const MAX_SUNLIT: usize = 24;
+
 /// `CONSTANT "name in JavaScript" size`, placed one after the other.
 macro_rules! layout {
     ($($(#[$doc:meta])* $name:ident $js:literal $size:expr;)*) => {
@@ -47,6 +50,7 @@ layout! {
     SHADOW_VALID "shadowValid" 1;
     SUN_ABOVE_HORIZON "above" 1;
     SUN_IN_FRONT "inFront" 1;
+    SUN_BEHIND_SKYLINE "blocked" 1;
     SHADOW_ANGLE_DEG "shadowAngle" 1;
     SHADOW_LENGTH "shadowLen" 1;
     INDICATED_TIME_H "indicated" 1;
@@ -85,6 +89,12 @@ layout! {
     ECLIPSE_KIND "eclipseKind" 1;
     SUN_RADIUS_DEG "sunRadius" 1;
     MOON_RADIUS_DEG "moonRadius" 1;
+    MOON_BEHIND_SKYLINE "moonBlocked" 1;
+
+    // --- sundial_sunlit ---
+    SUNLIT_TOTAL_MIN "sunlitTotal" 1;
+    /// (from, to) in clock minutes.
+    SUNLIT "sunlit" 2 * MAX_SUNLIT;
 }
 
 /// The table as JSON: `{"fields":{"decl":0,…},"hourLine":["hour",…]}`.

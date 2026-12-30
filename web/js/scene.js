@@ -1,6 +1,6 @@
 /* What both renderers share: camera, bench geometry, sky, labels and lines. */
 import { add, clamp, cross, dot, fmtLatLon, len, memo, mixRgb, mul, norm, sub } from './util.js';
-import { selected, state } from './state.js';
+import { SKYLINE_BINS, selected, skylineHeights, state } from './state.js';
 import { clockCurves, effMagnetic, evaluate, exoticCurves, modelMagnetic } from './core.js';
 
 export const canvas = document.getElementById('scene');
@@ -163,7 +163,7 @@ function engravedCurves(dial) {
 const roseMagnetic = dial => effMagnetic(dial, state.dateA) || modelMagnetic(dial, state.dateA);
 
 /** Is the plate lit by the Moon alone, brightly enough to read? */
-export const moonlit = e => e.alt < -4 && e.moon.alt > 0 && e.moon.illum > 0.25 && dot(e.moon.vec, e.normal) > 0.05;
+export const moonlit = e => e.alt < -4 && e.moon.alt > 0 && !e.moon.blocked && e.moon.illum > 0.25 && dot(e.moon.vec, e.normal) > 0.05;
 export const eclipsed = e => e.above && e.moon.eclipseObsc > 0.002;
 
 /** Moon disc over the enlarged Sun ball, as seen from the dial: the true
@@ -184,7 +184,7 @@ export function shadowProblem(e) {
   if (e.shadowValid) return '';
   if (e.polar === -1 && !e.above) return 'polar night';
   if (!e.above) return moonlit(e) ? 'night — moonlight only' : 'night — no shadow';
-  return 'Sun behind the face';
+  return e.blocked ? 'Sun behind the skyline' : 'Sun behind the face';
 }
 
 export function skyColors(e) {
@@ -294,6 +294,23 @@ export function dialLines(ev, O, onFace, line, dot3, isSel, color) {
   }
   if (state.show.sunpath)
     for (const run of sunPath(dial)) line(run.map(at), '#ffc766', 1.6, 0.6, 1);
+
+  if (dial.skyline) {
+    // On the same little sky as the Sun's path: outline, and hatching below it.
+    const heights = skylineHeights(dial), color = isSel ? '#9fc28f' : '#6f8a66';
+    const sky = (bin, h) => {
+      const az = bin * 2 * Math.PI / SKYLINE_BINS, alt = h * Math.PI / 180;
+      return at(mul([Math.sin(az) * Math.cos(alt), Math.cos(az) * Math.cos(alt), Math.sin(alt)], SKY_R));
+    };
+    heights.forEach((h, i) => {
+      const before = heights[(i || SKYLINE_BINS) - 1];
+      const arc = (x, lo, hi) => Array.from({ length: 7 }, (_, k) => sky(x, lo + (hi - lo) * k / 6));
+      if (h !== before) line(arc(i, before, h), color, 1.8, 0.9, 1);
+      if (!h) return;
+      line([sky(i, h), sky(i + 1, h)], color, 1.8, 0.9, 1);
+      line(arc(i + 0.5, 0, h), color, 1.2, 0.35, 1);
+    });
+  }
 
   if (facing) {
     if (dial.type === 3) {

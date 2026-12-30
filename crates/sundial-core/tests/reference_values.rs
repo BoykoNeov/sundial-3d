@@ -6,8 +6,8 @@
 use sundial_core::dial::{build_frame, project_onto_plane, DialType};
 use sundial_core::solar::PolarState;
 use sundial_core::{
-    evaluate, hour_line_angle_formula, julian_day, solar_coordinates, solar_position, DialConfig,
-    Vec3,
+    evaluate, evaluate_with_skyline, hour_line_angle_formula, julian_day, solar_coordinates,
+    solar_position, sunlit_intervals, DialConfig, Skyline, Vec3,
 };
 
 fn approx(a: f64, b: f64, tol: f64, what: &str) {
@@ -1144,6 +1144,129 @@ fn shared_buffer_layout_is_consistent() {
     assert_eq!(names.len(), FIELDS.len(), "duplicate field name");
     assert!(FIELDS.windows(2).all(|w| w[0].1 < w[1].1));
     assert_eq!(MOON_ALTITUDE_DEG - HOUR_LINES, 17 * 5);
-    assert_eq!(BUFFER_LEN, MOON_RADIUS_DEG + 1);
+    assert_eq!(BUFFER_LEN, SUNLIT + 2 * MAX_SUNLIT);
     assert!(to_json().starts_with("{\"fields\":{\"decl\":0,\"eot\":1,"));
+}
+
+// --- Local skyline ----------------------------------------------------------
+
+const UP: Vec3 = Vec3 {
+    x: 0.0,
+    y: 0.0,
+    z: 1.0,
+};
+const SOFIA: (f64, f64, f64) = (42.6977, 23.3219, 3.0);
+
+/// A skyline `height` degrees high from azimuth `from` to `to`.
+fn obstacle(from: f64, to: f64, height: f64) -> Skyline {
+    let mut s = Skyline::FLAT;
+    for (i, h) in s.0.iter_mut().enumerate() {
+        let centre = (i as f64 + 0.5) * 2.0;
+        if from < centre && centre < to {
+            *h = height;
+        }
+    }
+    s
+}
+fn sofia_sun(month: u32, day: u32, face: Vec3, skyline: &Skyline) -> Vec<(f64, f64)> {
+    let (lat, lon, tz) = SOFIA;
+    sunlit_intervals(
+        julian_day(2026, month, day, 9.0),
+        lat,
+        lon,
+        tz,
+        face,
+        skyline,
+    )
+}
+
+#[test]
+fn open_country_sun_matches_sunrise_and_sunset() {
+    let (lat, lon, tz) = SOFIA;
+    for (month, day) in [(3, 20), (6, 21), (9, 23), (12, 21)] {
+        let s = solar_position(julian_day(2026, month, day, 9.0), lat, lon, tz);
+        let lit = sofia_sun(month, day, UP, &Skyline::FLAT);
+        assert_eq!(lit.len(), 1);
+        // The centre of the disc rises a little after the upper limb.
+        approx(lit[0].0 - s.sunrise_clock_min, 1.7, 1.2, "first sun");
+        approx(s.sunset_clock_min - lit[0].1, 1.7, 1.2, "last sun");
+    }
+    // Any hour of the date gives the same answer.
+    let at = |h| sunlit_intervals(julian_day(2026, 6, 21, h), lat, lon, tz, UP, &Skyline::FLAT)[0];
+    approx(at(-2.9).0, at(20.9).0, 1e-3, "same date, same sunrise");
+}
+
+#[test]
+fn skyline_edges_are_where_the_sun_crosses_them() {
+    let (lat, lon, tz) = SOFIA;
+    let skyline = obstacle(160.0, 200.0, 40.0); // a house to the south
+    let lit = sofia_sun(12, 21, UP, &skyline);
+    assert_eq!(lit.len(), 2, "winter noon Sun (24 deg) is behind it");
+    for (minute, edge) in [(lit[0].1, 160.0), (lit[1].0, 200.0)] {
+        let jd = julian_day(2026, 12, 21, minute / 60.0 - tz);
+        approx(
+            solar_position(jd, lat, lon, tz).azimuth_deg,
+            edge,
+            0.05,
+            "azimuth at the edge",
+        );
+    }
+    // The summer noon Sun (71 deg) clears it.
+    assert_eq!(sofia_sun(6, 21, UP, &skyline).len(), 1);
+
+    // A level ridge all round: the Sun appears at its height.
+    let lit = sofia_sun(6, 21, UP, &obstacle(0.0, 360.0, 20.0));
+    let jd = julian_day(2026, 6, 21, lit[0].0 / 60.0 - tz);
+    let alt = solar_position(jd, lat, lon, tz).apparent_altitude_deg;
+    approx(alt, 20.0, 0.02, "altitude over the ridge");
+}
+
+#[test]
+fn wall_faces_only_get_the_sun_in_front_of_them() {
+    let south_wall = Vec3::new(0.0, -1.0, 0.0);
+    let north_wall = Vec3::new(0.0, 1.0, 0.0);
+    // At the equinox a south wall sees all of the day but the few minutes when
+    // refraction shows the Sun before it reaches due east and after due west.
+    let day = sofia_sun(3, 20, UP, &Skyline::FLAT);
+    let south = sofia_sun(3, 20, south_wall, &Skyline::FLAT);
+    approx(south[0].1 - south[0].0, day[0].1 - day[0].0, 8.0, "equinox");
+    // In June the north wall gets early morning and late evening only.
+    assert_eq!(sofia_sun(6, 21, north_wall, &Skyline::FLAT).len(), 2);
+    assert_eq!(sofia_sun(6, 21, south_wall, &Skyline::FLAT).len(), 1);
+}
+
+#[test]
+fn polar_day_and_night_sunlight() {
+    let sun = |month, skyline: &Skyline| {
+        sunlit_intervals(
+            julian_day(2026, month, 21, 10.0),
+            78.2232,
+            15.6267,
+            2.0,
+            UP,
+            skyline,
+        )
+    };
+    let day = sun(6, &Skyline::FLAT);
+    approx(day[0].1 - day[0].0, 1440.0, 1e-6, "midnight sun");
+    assert!(sun(12, &Skyline::FLAT).is_empty());
+    // A mountain to the north takes the midnight sun (11.7 deg) away.
+    assert!(
+        sun(6, &obstacle(0.0, 360.0, 12.5))
+            .iter()
+            .map(|(a, b)| b - a)
+            .sum::<f64>()
+            < 1300.0
+    );
+}
+
+#[test]
+fn no_shadow_behind_the_skyline() {
+    let cfg = DialConfig::new(SOFIA.0, SOFIA.1);
+    let jd = julian_day(2026, 12, 21, 10.0);
+    let open = evaluate(jd, 2.0, &cfg).shadow;
+    let shaded = evaluate_with_skyline(jd, 2.0, &cfg, &obstacle(160.0, 200.0, 40.0)).shadow;
+    assert!(open.valid && !open.sun_behind_skyline);
+    assert!(shaded.sun_above_horizon && shaded.sun_behind_skyline && !shaded.valid);
+    assert!(shaded.indicated_solar_time_h.is_nan());
 }

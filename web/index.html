@@ -51,6 +51,25 @@
     <p class="note">Same local clock time on both dates, at each dial's own timezone offset.
       <span class="swatch a"></span> shadow A&nbsp; <span class="swatch b"></span> shadow B (ghost)</p>
 
+    <details class="panel sky-panel" id="sky-panel">
+      <summary>Skyline: what stands around the selected dial?</summary>
+      <div class="panel-body">
+      <p class="small">Draw the houses, trees and hills that can hide the Sun. Draw along the bottom to erase.</p>
+      <canvas id="skyline" role="img" aria-label="Panorama of the sky with the Sun's paths; the fields below add obstacles without drawing" width="920" height="220"></canvas>
+      <div class="sky-form">
+        <label>From direction ° <input type="number" id="sky-from" min="0" max="360" step="1" value="90"></label>
+        <label>clockwise to ° <input type="number" id="sky-to" min="0" max="360" step="1" value="130"></label>
+        <label>Height ° <input type="number" id="sky-height" min="1" max="90" step="1" value="30"></label>
+        <button id="sky-add" type="button">Add obstacle</button>
+        <button id="sky-clear" type="button">Clear skyline</button>
+      </div>
+      <p class="small warn" id="sky-status" role="status"></p>
+      <p class="note">North is 0°, east 90°, south 180°, west 270°. Heights are angles seen from the dial: a fist
+        at arm's length covers about 10°. Curves: Sun on date A (yellow, with clock times), date B (cyan), solstices
+        and equinox (grey).</p>
+      </div>
+    </details>
+
     <div id="readout" class="readout"></div>
 
     <div class="chart-box">
@@ -58,6 +77,7 @@
         <select id="chart-metric">
           <option value="eot">Equation of time (min)</option>
           <option value="daylen">Day length (hours)</option>
+          <option value="sunlit">Sun on the dial (hours; dashed: day length)</option>
           <option value="error">Reading error at current clock time (min)</option>
           <option value="noon">Solar noon (clock time)</option>
           <option value="decl">Solar declination (°)</option>

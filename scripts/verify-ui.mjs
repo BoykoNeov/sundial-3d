@@ -184,6 +184,33 @@ if (hook) {
   const missing = [...reads('F').filter(n => !(n in fields)), ...reads('H').filter(n => !hourLine.includes(n))];
   check(`core has every field the script reads: ${missing.join() || 'ok'}`, reads('F').length > 40 && !missing.length);
 }
+// Skyline: an obstacle shades the dial, travels in share links, and clears.
+{
+  const hook = sandbox.window.__sundial, el = id => documentStub.getElementById(id);
+  hook.decodeState(hook.encodeState());
+  const d = Object.assign(hook.state.dials[0], { lat: 42.6977, lon: 23.3219, zone: 2, type: 0 });
+  hook.state.selectedId = d.id; hook.state.dateA = '2026-12-21'; hook.state.clockMin = 720;
+  const add = (from, to, height) => {
+    Object.assign(el('sky-from'), { value: from }); Object.assign(el('sky-to'), { value: to });
+    Object.assign(el('sky-height'), { value: height });
+    el('sky-add').onclick();
+  };
+  add('350', '10', '90'); add('160', '200', '40');
+  const marks = [...d.skyline].map((c, i) => c !== '#' ? i : -1).filter(i => i >= 0);
+  check('obstacle bins, also across north', marks.length === 30 && marks[0] === 0 && marks.at(-1) === 179 && d.skyline[90] === 'K');
+  check('shaded dial says so', el('readout').innerHTML.includes('Sun behind the skyline') && el('readout').innerHTML.includes('in 2 periods'));
+  add('0', '400', '10');
+  check('bad obstacle is refused', !!el('sky-status').textContent && d.skyline[45] === '#');
+  hook.state.chartMetric = 'sunlit';
+  hook.render();
+  check('sun-on-the-dial chart', drawCalls.texts.some(t => t.includes('average')));
+  const kept = d.skyline, code = hook.encodeState();
+  hook.decodeState(code);
+  check('skyline survives a share link', hook.state.dials[0].skyline === kept && hook.state.chartMetric === 'sunlit');
+  hook.state.dials[0].skyline = '<script>';
+  hook.decodeState(hook.encodeState());
+  check('damaged skyline is dropped', hook.state.dials[0].skyline === '');
+}
 // Names from a share link are data, never markup.
 {
   const hook = sandbox.window.__sundial;

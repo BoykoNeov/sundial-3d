@@ -3,7 +3,7 @@ import {
   escapeHtml, fmtClockMin, fmtDur, fmtHours, fmtLatLon, fmtOffset, fmtSigned, wrap,
 } from './util.js';
 import { GNOMON_BASE, state } from './state.js';
-import { modelMagnetic, readingError } from './core.js';
+import { modelMagnetic, readingError, sunlight } from './core.js';
 import { eclipsed, shadowProblem } from './scene.js';
 
 let lastReadoutKey = '';
@@ -17,7 +17,7 @@ export function updateReadout(ev) {
     `<tr><td>${label}</td><td class="a">${va}</td>${state.compare ? `<td class="b">${vb}</td>` : ''}</tr>`);
   const shadowTxt = e => e.shadowValid
     ? `${fmtSigned(e.shadowAngle, '°')} · ${(e.shadowLen / GNOMON_BASE).toFixed(2)}×`
-    : (e.polar === -1 && !e.above ? 'polar night' : !e.above ? 'below horizon' : 'behind face');
+    : (e.polar === -1 && !e.above ? 'polar night' : !e.above ? 'below horizon' : e.blocked ? 'behind skyline' : 'behind face');
   row('Sun altitude (refracted) / azimuth',
     `${a.apparentAlt.toFixed(1)}° / ${a.az.toFixed(1)}°`, b && `${b.apparentAlt.toFixed(1)}° / ${b.az.toFixed(1)}°`);
   row('Declination', fmtSigned(a.decl, '°', 2), b && fmtSigned(b.decl, '°', 2));
@@ -59,6 +59,14 @@ export function updateReadout(ev) {
   row('Magnetic declination (WMM2025 / IGRF-14)', fmtSigned(modelMagnetic(dial, state.dateA), '°', 1),
       b && fmtSigned(modelMagnetic(dial, state.dateB), '°', 1));
   row('Day length', fmtDur(a.dayLen), b && fmtDur(b.dayLen));
+  const sunA = sunlight(dial, state.dateA, a), sunB = b && sunlight(dial, state.dateB, b);
+  const sunTxt = s => {
+    if (!s.periods.length) return 'none';
+    const shown = s.periods.slice(0, 4).map(([from, to]) =>
+      to - from > 1439 ? 'all day' : `${fmtClockMin(from)}–${fmtClockMin(to)}`).join('<br>');
+    return `${fmtDur(s.total)}<br>${shown}${s.periods.length > 4 ? '<br>…' : ''}`;
+  };
+  row('Direct sun on the dial (clear of the skyline, in front of the face)', sunTxt(sunA), b && sunTxt(sunB));
 
   let diff = '';
   if (state.compare && b) {
@@ -95,6 +103,10 @@ export function updateReadout(ev) {
     tile('Daylight', a.polar > 0 ? '24 h' : a.polar < 0 ? 'none' : fmtDur(a.dayLen),
       a.polar !== 0 ? (a.polar > 0 ? 'polar day' : 'polar night') : `${fmtClockMin(a.sunrise)} – ${fmtClockMin(a.sunset)}`),
   ];
+  if (dial.skyline || a.dayLen - sunA.total > 15)
+    tiles.push(tile('Sun on the dial', sunA.periods.length ? fmtDur(sunA.total) : 'none',
+      !sunA.periods.length ? 'shaded or facing away all day' : sunA.periods.length === 1
+        ? `${fmtClockMin(sunA.periods[0][0])} – ${fmtClockMin(sunA.periods[0][1])}` : `in ${sunA.periods.length} periods, listed below`));
   document.getElementById('readout').innerHTML = `
     <h2>${escapeHtml(dial.name)} <small>${fmtLatLon(dial)} · ${zoneTxt(a)}${b && b.tz.offset !== a.tz.offset ? ` · date B: ${zoneTxt(b)}` : ''}</small></h2>
     <div class="tiles">${tiles.join('')}</div>

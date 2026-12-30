@@ -11,6 +11,7 @@ pub mod geomag;
 pub mod igrf_data;
 pub mod layout;
 pub mod moon;
+pub mod skyline;
 pub mod solar;
 pub mod svg;
 pub mod tz;
@@ -21,12 +22,13 @@ pub mod vec3;
 pub mod wasm;
 
 pub use dial::{
-    build_frame, clock_from_apparent, clock_time_curve, evaluate, exotic_hour_curve,
-    exotic_hour_readings, hour_line_angle_formula, sunrise_hour_angle, DialConfig, DialType,
-    Evaluation, ExoticHours,
+    build_frame, clock_from_apparent, clock_time_curve, evaluate, evaluate_with_skyline,
+    exotic_hour_curve, exotic_hour_readings, hour_line_angle_formula, sunrise_hour_angle,
+    DialConfig, DialType, Evaluation, ExoticHours,
 };
 pub use geomag::{magnetic_declination, magnetic_field};
 pub use moon::{eclipse_circumstances, moon_position, next_eclipse, EclipseKind, MoonPosition};
+pub use skyline::{sunlit_intervals, Skyline};
 pub use solar::{julian_day, solar_coordinates, solar_position, PolarState, SolarPosition};
 pub use svg::{generate_svg, generate_svg_with_options, SvgOptions};
 pub use tz::{abbrev_for_local, offset_for_local};

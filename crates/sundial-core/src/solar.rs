@@ -160,6 +160,38 @@ pub fn sun_vector(lat_deg: f64, decl_deg: f64, hour_angle_deg: f64) -> Vec3 {
     .normalized()
 }
 
+/// Where the Sun appears to stand, refraction included.
+#[derive(Clone, Copy, Debug)]
+pub struct ApparentSun {
+    pub geometric_altitude_deg: f64,
+    pub refraction_deg: f64,
+    pub altitude_deg: f64,
+    /// Compass azimuth: 0 = north, 90 = east, 180 = south.
+    pub azimuth_deg: f64,
+    /// Unit vector toward the refracted Sun, ENU: the one that casts shadows.
+    pub vector: Vec3,
+}
+
+pub fn apparent_sun(lat_deg: f64, decl_deg: f64, hour_angle_deg: f64) -> ApparentSun {
+    let geometric = sun_vector(lat_deg, decl_deg, hour_angle_deg);
+    let geometric_altitude_deg = geometric.z.clamp(-1.0, 1.0).asin().to_degrees();
+    let azimuth_deg = norm360(geometric.x.atan2(geometric.y).to_degrees());
+    let refraction_deg = refraction_deg(geometric_altitude_deg);
+    let altitude_deg = geometric_altitude_deg + refraction_deg;
+    let (alt_r, az_r) = (altitude_deg.to_radians(), azimuth_deg.to_radians());
+    ApparentSun {
+        geometric_altitude_deg,
+        refraction_deg,
+        altitude_deg,
+        azimuth_deg,
+        vector: Vec3::new(
+            alt_r.cos() * az_r.sin(),
+            alt_r.cos() * az_r.cos(),
+            alt_r.sin(),
+        ),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PolarState {
     Normal,
@@ -210,18 +242,7 @@ pub fn solar_position(jd: f64, lat_deg: f64, lon_deg: f64, tz_offset_h: f64) -> 
     let apparent_h = (tst_min / 60.0).rem_euclid(24.0);
     let mean_h = ((utc_min + 4.0 * lon_deg) / 60.0).rem_euclid(24.0);
 
-    let sv_geom = sun_vector(lat_deg, decl, hour_angle);
-    let altitude = sv_geom.z.clamp(-1.0, 1.0).asin().to_degrees();
-    let azimuth = norm360(sv_geom.x.atan2(sv_geom.y).to_degrees());
-    // The shadow is cast by the refracted (apparent) Sun.
-    let refr = refraction_deg(altitude);
-    let apparent_altitude = altitude + refr;
-    let (alt_r, az_r) = (apparent_altitude.to_radians(), azimuth.to_radians());
-    let sv = Vec3::new(
-        alt_r.cos() * az_r.sin(),
-        alt_r.cos() * az_r.cos(),
-        alt_r.sin(),
-    );
+    let sun = apparent_sun(lat_deg, decl, hour_angle);
 
     let (solar_noon_clock_min, sunrise, sunset, day_length, polar) =
         day_events(jd, lat_deg, lon_deg, tz_offset_h);
@@ -230,11 +251,11 @@ pub fn solar_position(jd: f64, lat_deg: f64, lon_deg: f64, tz_offset_h: f64) -> 
         declination_deg: decl,
         equation_of_time_min: eot,
         hour_angle_deg: hour_angle,
-        altitude_deg: altitude,
-        apparent_altitude_deg: apparent_altitude,
-        refraction_deg: refr,
-        azimuth_deg: azimuth,
-        sun_vector: sv,
+        altitude_deg: sun.geometric_altitude_deg,
+        apparent_altitude_deg: sun.altitude_deg,
+        refraction_deg: sun.refraction_deg,
+        azimuth_deg: sun.azimuth_deg,
+        sun_vector: sun.vector,
         apparent_solar_time_h: apparent_h,
         mean_solar_time_h: mean_h,
         sunrise_clock_min: sunrise,

@@ -52,6 +52,25 @@ b = evaluate(jd(2026, 6, 21, 12), 3, 42.6977, 23.3219, 0, 15);
 console.log(`     15° azimuth error -> indicated ${b[F.indicated].toFixed(2)}h vs apparent ${b[F.apparent].toFixed(2)}h`);
 if (Math.abs(b[F.indicated] - b[F.apparent]) * 60 < 10) { console.log('FAIL misalignment should cost >10 min'); failures++; }
 
+// A skyline hides the winter noon Sun and splits the day in two.
+{
+  const heights = () => new Float64Array(ex.memory.buffer, ex.sundial_skyline_ptr(), ex.sundial_skyline_len());
+  const noon = jd(2026, 12, 21, 10);
+  const sunlit = () => ex.sundial_sunlit(noon, 2, 42.6977, 23.3219, 0, 0, 1);
+  check('open country: one period of sun', sunlit(), 1, 0);
+  const open = buf()[F.sunlitTotal];
+  heights().fill(40, 80, 100); // azimuth 160-200
+  check('behind a house: two periods', sunlit(), 2, 0);
+  const [t0, t1, t2, t3] = buf().slice(F.sunlit, F.sunlit + 4);
+  check('total is the sum of the periods', buf()[F.sunlitTotal], t1 - t0 + t3 - t2, 1e-9);
+  check('house takes the middle out', open - buf()[F.sunlitTotal], t2 - t1, 1e-6);
+  b = evaluate(noon, 2, 42.6977, 23.3219);
+  check('no shadow behind the house', b[F.shadowValid] * 2 + b[F.blocked], 1, 0);
+  heights().fill(0);
+  b = evaluate(noon, 2, 42.6977, 23.3219);
+  check('shadow back without it', b[F.shadowValid] * 2 + b[F.blocked], 2, 0);
+}
+
 // DST-aware timezones through the ABI: Madrid CEST vs CET, Sydney AEDT vs AEST.
 check('Madrid June offset (CEST)', ex.sundial_tz_offset(1, 2026, 6, 21, 720), 2, 0);
 check('Madrid Dec offset (CET)', ex.sundial_tz_offset(1, 2026, 12, 21, 720), 1, 0);

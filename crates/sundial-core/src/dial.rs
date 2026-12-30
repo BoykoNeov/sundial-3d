@@ -19,6 +19,7 @@
 //! latitude while tilting the style, to show the error a wrong-latitude
 //! gnomon introduces.
 
+use crate::skyline::Skyline;
 use crate::solar::{polar_axis, solar_position, sun_vector, SolarPosition};
 use crate::vec3::Vec3;
 
@@ -163,10 +164,13 @@ pub struct DialFrame {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Shadow {
-    /// Sun is above the horizon *and* in front of the dial face.
+    /// Sun is above the horizon, clear of the skyline *and* in front of the
+    /// dial face.
     pub valid: bool,
     pub sun_above_horizon: bool,
     pub sun_in_front_of_face: bool,
+    /// Up, but hidden by something on the local skyline.
+    pub sun_behind_skyline: bool,
     /// Shadow of the gnomon base point and of the nodus, ENU, dial centre at
     /// the origin. The style's shadow is the segment origin -> tip_shadow.
     pub base_shadow: Vec3,
@@ -556,6 +560,16 @@ fn installed(cfg: &DialConfig) -> DialConfig {
 
 /// Everything for one dial at one instant: solar position, frame, shadow.
 pub fn evaluate(jd_utc: f64, tz_offset_h: f64, cfg: &DialConfig) -> Evaluation {
+    evaluate_with_skyline(jd_utc, tz_offset_h, cfg, &Skyline::FLAT)
+}
+
+/// `evaluate` for a dial with things around it that can hide the Sun.
+pub fn evaluate_with_skyline(
+    jd_utc: f64,
+    tz_offset_h: f64,
+    cfg: &DialConfig,
+    skyline: &Skyline,
+) -> Evaluation {
     let solar = solar_position(jd_utc, cfg.latitude_deg, cfg.longitude_deg, tz_offset_h);
     let mut cfg_owned = *cfg;
     cfg_owned.declination_deg = solar.declination_deg;
@@ -565,7 +579,8 @@ pub fn evaluate(jd_utc: f64, tz_offset_h: f64, cfg: &DialConfig) -> Evaluation {
     // The refracted Sun casts the shadow, so it is also what must be up.
     let above = solar.apparent_altitude_deg > 0.0;
     let in_front = sun.dot(frame.normal) > 1e-9;
-    let valid = above && in_front;
+    let hidden = skyline.hides(solar.apparent_altitude_deg, solar.azimuth_deg);
+    let valid = above && in_front && !hidden;
 
     let (base_shadow, tip_shadow) = if valid {
         (
@@ -612,6 +627,7 @@ pub fn evaluate(jd_utc: f64, tz_offset_h: f64, cfg: &DialConfig) -> Evaluation {
             valid,
             sun_above_horizon: above,
             sun_in_front_of_face: in_front,
+            sun_behind_skyline: hidden,
             base_shadow,
             tip_shadow,
             angle_from_noon_deg: angle,

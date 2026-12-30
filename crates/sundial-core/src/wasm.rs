@@ -3,8 +3,9 @@
 //! shared buffer. Its layout is defined in `layout.rs`, which the web view
 //! reads through `sundial_layout`.
 
-use crate::dial::{evaluate, DialConfig, DialType};
+use crate::dial::{evaluate_with_skyline, DialConfig, DialType};
 use crate::layout::{self, BUFFER_LEN};
+use crate::skyline::{sunlit_intervals, Skyline, BINS};
 use crate::solar::PolarState;
 use crate::vec3::Vec3;
 
@@ -37,6 +38,51 @@ pub extern "C" fn sundial_layout() -> usize {
         buf[..json.len()].copy_from_slice(json.as_bytes());
     }
     json.len()
+}
+
+/// The skyline around the dial, which `sundial_evaluate`, `sundial_moon` and
+/// `sundial_sunlit` look at. Starts flat.
+static mut SKYLINE: Skyline = Skyline::FLAT;
+
+fn skyline() -> Skyline {
+    // SAFETY: single-threaded wasm; JS writes the heights between calls.
+    unsafe { *core::ptr::addr_of!(SKYLINE) }
+}
+
+/// `sundial_skyline_len` heights in degrees for JS to fill in.
+#[no_mangle]
+pub extern "C" fn sundial_skyline_ptr() -> *mut f64 {
+    core::ptr::addr_of_mut!(SKYLINE) as *mut f64
+}
+
+#[no_mangle]
+pub extern "C" fn sundial_skyline_len() -> usize {
+    BINS
+}
+
+/// When the Sun shines on a face with normal (nx, ny, nz) during the clock
+/// date at `jd_utc`. Returns the number of periods written to the buffer.
+#[no_mangle]
+pub extern "C" fn sundial_sunlit(
+    jd_utc: f64,
+    tz_offset_h: f64,
+    lat_deg: f64,
+    lon_deg: f64,
+    nx: f64,
+    ny: f64,
+    nz: f64,
+) -> usize {
+    let face = Vec3::new(nx, ny, nz);
+    let periods = sunlit_intervals(jd_utc, lat_deg, lon_deg, tz_offset_h, face, &skyline());
+    // SAFETY: see sundial_buffer_ptr.
+    let b = unsafe { &mut *core::ptr::addr_of_mut!(BUFFER) };
+    b[layout::SUNLIT_TOTAL_MIN] = periods.iter().map(|(from, to)| to - from).sum();
+    let shown = periods.len().min(layout::MAX_SUNLIT);
+    for (i, (from, to)) in periods[..shown].iter().enumerate() {
+        b[layout::SUNLIT + 2 * i] = *from;
+        b[layout::SUNLIT + 2 * i + 1] = *to;
+    }
+    shown
 }
 
 /// gnomon_override_deg: NaN means "correct for the latitude".
@@ -74,7 +120,7 @@ pub extern "C" fn sundial_evaluate(
         plane_tilt_deg,
         declination_deg: 0.0,
     };
-    let ev = evaluate(jd_utc, tz_offset_h, &cfg);
+    let ev = evaluate_with_skyline(jd_utc, tz_offset_h, &cfg, &skyline());
     let s = &ev.solar;
     let f = &ev.frame;
     let sh = &ev.shadow;
@@ -100,6 +146,7 @@ pub extern "C" fn sundial_evaluate(
     b[layout::SHADOW_VALID] = sh.valid as i32 as f64;
     b[layout::SUN_ABOVE_HORIZON] = sh.sun_above_horizon as i32 as f64;
     b[layout::SUN_IN_FRONT] = sh.sun_in_front_of_face as i32 as f64;
+    b[layout::SUN_BEHIND_SKYLINE] = sh.sun_behind_skyline as i32 as f64;
     b[layout::SHADOW_ANGLE_DEG] = sh.angle_from_noon_deg;
     b[layout::SHADOW_LENGTH] = sh.length;
     b[layout::INDICATED_TIME_H] = sh.indicated_solar_time_h;
@@ -361,6 +408,7 @@ pub extern "C" fn sundial_moon(jd_utc: f64, lat_deg: f64, lon_deg: f64) {
     };
     b[layout::SUN_RADIUS_DEG] = e.sun_radius_deg;
     b[layout::MOON_RADIUS_DEG] = e.moon_radius_deg;
+    b[layout::MOON_BEHIND_SKYLINE] = skyline().hides(m.altitude_deg, m.azimuth_deg) as i32 as f64;
 }
 
 /// JD of next eclipse maximum at a place, or NaN. Its obscuration goes

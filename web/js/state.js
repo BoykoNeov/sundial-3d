@@ -19,6 +19,16 @@ export const PRESETS = [
 export const GNOMON_BASE = 0.6; // plate radius is 1.65; keeps most noon shadows on it
 export const PALETTE = ['#e8a33d', '#4fc3d9', '#b48ce8', '#7fd98c', '#e87a9a', '#d9d24f'];
 
+/* What stands around a dial: its height in whole degrees for every 2 deg of
+ * compass azimuth, one character each ('#' = 0) to keep share links short.
+ * '' = open country. */
+export const SKYLINE_BINS = 180;
+export const isSkyline = x => typeof x === 'string' && /^[#-}]{180}$/.test(x);
+export const skylineHeights = dial => Array.from({ length: SKYLINE_BINS },
+  (_, i) => dial.skyline ? dial.skyline.charCodeAt(i) - 35 : 0);
+export const packSkyline = heights => heights.some(h => h > 0)
+  ? String.fromCharCode(...heights.map(h => h + 35)) : '';
+
 let nextId = 1;
 export function setNextId(id) { nextId = id; }
 export function makeDial(preset, type = 0) {
@@ -27,6 +37,7 @@ export function makeDial(preset, type = 0) {
     zone: preset.zone ?? -1,
     type, azimuth: 0, wall: 0, tilt: 0, magnetic: 0, magneticAuto: false, planeAz: 180, planeTilt: 45,
     gnomonLock: true, gnomonAngle: Math.abs(preset.lat),
+    skyline: '',
   };
 }
 export const state = {

@@ -82,6 +82,19 @@ try {
   check('web/ modules draw the same readout', await dev.innerHTML('#readout') === await page.innerHTML('#readout'));
   await dev.close();
 
+  // --- Drawing a skyline: up to 45 deg from the east edge to the south.
+  await page.click('#sky-panel summary');
+  await page.locator('#skyline').scrollIntoViewIfNeeded();
+  const box = await page.locator('#skyline').boundingBox();
+  const spot = (az, alt) => [box.x + 34 + az / 360 * (box.width - 42), box.y + 8 + (90 - alt) / 90 * (box.height - 30)];
+  await page.mouse.move(...spot(91, 45)); await page.mouse.down();
+  await page.mouse.move(...spot(181, 45), { steps: 4 }); await page.mouse.up();
+  await page.mouse.move(...spot(300, 80)); // button up: draws nothing
+  const drawn = await page.evaluate(() => [...__sundial.state.dials[0].skyline].map(c => c.charCodeAt(0) - 35));
+  check('skyline can be drawn', drawn.every((h, i) => Math.abs(h - (i >= 45 && i <= 90 ? 45 : 0)) <= 1), `(${drawn[45]}, ${drawn[90]})`);
+  await page.click('#sky-clear');
+  check('skyline can be cleared', await page.evaluate(() => __sundial.state.dials[0].skyline === ''));
+
   // --- The bench survives a reload.
   await rename(page, 'Mine');
   await reload(page); // at once: saved on the way out

@@ -1,7 +1,7 @@
 /* Year chart of the selected dial. */
 import { $, clamp, fmtClockMin, fmtDur, fmtSigned } from './util.js';
 import { selected, state } from './state.js';
-import { evaluate, readingError, wasm } from './core.js';
+import { evaluate, readingError, sunlight, wasm } from './core.js';
 import { sizeCanvas } from './scene.js';
 import { render } from './render.js';
 import { setLive, stopPlay } from './playback.js';
@@ -30,15 +30,16 @@ export function drawChart() {
   if (key === chartKey) return;
   chartKey = key;
   if (!chartData || chartData.key !== dataKey) {
-    const pts = [];
+    const pts = [], under = []; // `under`: day length, for comparison
     for (let doy = 0; doy < yearDays(year); doy++) {
       const iso = new Date(Date.UTC(year, 0, 1 + doy)).toISOString().slice(0, 10);
       const e = evaluate(dial, iso, metric === 'error' ? state.clockMin : 720, false);
+      if (metric === 'sunlit') { pts.push(sunlight(dial, iso, e).total / 60); under.push(e.dayLen / 60); continue; }
       pts.push({ eot: e.eot, daylen: e.dayLen / 60, decl: e.decl, noon: e.noon / 60, error: readingError(e) }[metric]);
     }
-    chartData = { key: dataKey, pts };
+    chartData = { key: dataKey, pts, under };
   }
-  const { pts } = chartData, n = pts.length;
+  const { pts, under } = chartData, n = pts.length;
   const { l, r, t, b } = CHART_PAD;
   const g = el.getContext('2d');
   sizeCanvas(el, W, H, dpr);
@@ -46,26 +47,30 @@ export function drawChart() {
   g.fillStyle = '#101c2b'; g.fillRect(0, 0, W, H);
   g.font = '12px system-ui, sans-serif';
   g.fillStyle = '#cfe0ef'; g.textAlign = 'left';
-  g.fillText(`${dial.name} · ${year}`, l, 16);
   const vals = pts.filter(Number.isFinite);
+  const mean = list => list.reduce((s, v) => s + v, 0) / list.length;
+  const caption = `${dial.name} · ${year}` + (metric === 'sunlit'
+    ? ` · average ${fmtDur(mean(pts) * 60)} a day` : '');
+  g.fillText(caption, l, 12, W - l - r);
   if (!vals.length) {
     g.fillStyle = '#9fb4c8'; g.textAlign = 'center';
     g.fillText('The dial shows no readable shadow at this clock time on any day of the year.', W / 2, H / 2);
     return;
   }
-  let lo = Math.min(...vals), hi = Math.max(...vals);
+  let lo = Math.min(...vals), hi = Math.max(...vals, ...under);
   if (metric !== 'daylen' && metric !== 'noon') { lo = Math.min(lo, 0); hi = Math.max(hi, 0); }
   // Never zoom into rounding noise (a perfect dial's error is a flat line).
-  const minSpan = { eot: 1, daylen: 1, noon: 0.25, decl: 1, error: 4 }[metric];
+  const minSpan = { eot: 1, daylen: 1, sunlit: 1, noon: 0.25, decl: 1, error: 4 }[metric];
   if (hi - lo < minSpan) { const mid = (hi + lo) / 2; lo = mid - minSpan / 2; hi = mid + minSpan / 2; }
   const pad = (hi - lo) * 0.07;
   lo -= pad; hi += pad;
   const X = doy => l + doy / (n - 1) * (W - l - r);
   const Y = v => t + (hi - v) / (hi - lo) * (H - t - b);
-  const clocky = metric === 'noon' || metric === 'daylen';
+  const hoursOf = metric === 'daylen' || metric === 'sunlit';
+  const clocky = metric === 'noon' || hoursOf;
   const step = tickStep(hi - lo, clocky);
   const unit = { eot: ' min', error: ' min', decl: '°' }[metric];
-  const show = (v, digits) => metric === 'noon' ? fmtClockMin(v * 60) : metric === 'daylen' ? fmtDur(v * 60)
+  const show = (v, digits) => metric === 'noon' ? fmtClockMin(v * 60) : hoursOf ? fmtDur(v * 60)
     : fmtSigned(v, unit, digits);
 
   g.lineWidth = 1; g.textAlign = 'right';
@@ -74,7 +79,7 @@ export function drawChart() {
     g.strokeStyle = k === 0 && !clocky ? 'rgba(255,255,255,.45)' : 'rgba(255,255,255,.12)';
     g.beginPath(); g.moveTo(l, Y(v)); g.lineTo(W - r, Y(v)); g.stroke();
     g.fillStyle = '#9fb4c8';
-    g.fillText(metric === 'noon' ? fmtClockMin(v * 60) : metric === 'daylen' ? (step < 1 ? fmtDur(v * 60) : `${v} h`)
+    g.fillText(metric === 'noon' ? fmtClockMin(v * 60) : hoursOf ? (step < 1 ? fmtDur(v * 60) : `${v} h`)
       : `${v < 0 ? '−' : ''}${Math.abs(v).toFixed(step < 1 ? 1 : 0)}${metric === 'decl' ? '°' : ''}`, l - 6, Y(v) + 4);
   }
   g.textAlign = 'center';
@@ -83,6 +88,11 @@ export function drawChart() {
     const doy = (Date.UTC(year, m, 15) - Date.UTC(year, 0, 1)) / 86400000;
     g.fillText(W < 480 ? name[0] : name, X(doy), H - 9);
   });
+  if (under.length) {
+    g.strokeStyle = '#9fb4c8'; g.lineWidth = 1.2; g.setLineDash([5, 4]); g.beginPath();
+    under.forEach((v, doy) => doy ? g.lineTo(X(doy), Y(v)) : g.moveTo(X(doy), Y(v)));
+    g.stroke(); g.setLineDash([]);
+  }
   g.strokeStyle = '#e8a33d'; g.lineWidth = 2; g.beginPath();
   let prev = NaN;
   pts.forEach((v, doy) => {

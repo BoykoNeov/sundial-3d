@@ -1,7 +1,7 @@
 /* The Rust core (WebAssembly, raw ABI). All astronomy and dial geometry comes
  * from here; the rest of the page does input, drawing and readouts. */
 import { wrap } from './util.js';
-import { GNOMON_BASE, state } from './state.js';
+import { GNOMON_BASE, skylineHeights, state } from './state.js';
 
 export let wasm = null;
 export async function loadWasm() {
@@ -129,10 +129,30 @@ export function jdUtc(dateStr, clockMin, tz) {
   return Date.UTC(y, m - 1, d) / 86400000 + 2440587.5 + (clockMin - tz * 60) / 1440;
 }
 
+/** Tell the core what stands around this dial. */
+let coreSkyline = '';
+function useSkyline(dial) {
+  if (dial.skyline === coreSkyline) return;
+  new Float64Array(wasm.memory.buffer, wasm.sundial_skyline_ptr(), wasm.sundial_skyline_len())
+    .set(skylineHeights(dial));
+  coreSkyline = dial.skyline;
+}
+
+/** When the Sun shines on the dial's face during a day, given an evaluation
+ *  `e` of that date: total minutes and [from, to] clock minutes. */
+export function sunlight(dial, dateStr, e) {
+  useSkyline(dial);
+  const n = wasm.sundial_sunlit(jdUtc(dateStr, 720, e.tz.offset), e.tz.offset, dial.lat, dial.lon, ...e.normal);
+  const buf = sharedBuffer();
+  return { total: buf[F.sunlitTotal],
+    periods: Array.from({ length: n }, (_, i) => [buf[F.sunlit + 2 * i], buf[F.sunlit + 2 * i + 1]]) };
+}
+
 /** Evaluate one dial at one date/clock through the Rust core. The Moon and
  *  eclipse part is optional: curves over a day or year do not need it. */
 export function evaluate(dial, dateStr, clockMin, withMoon = true) {
   const tz = tzFor(dial, dateStr, clockMin);
+  useSkyline(dial);
   wasm.sundial_evaluate(
     jdUtc(dateStr, clockMin, tz.offset), tz.offset, dial.lat, dial.lon, dial.type,
     dial.azimuth, dial.wall, dial.tilt, effMagnetic(dial, dateStr),
@@ -156,6 +176,7 @@ export function evaluate(dial, dateStr, clockMin, withMoon = true) {
     apparent: b[F.apparent], mean: b[F.mean], sunrise: b[F.sunrise], sunset: b[F.sunset],
     noon: b[F.noon], dayLen: b[F.dayLen], polar: b[F.polar], sun: vec(F.sun),
     shadowValid: !!b[F.shadowValid], above: !!b[F.above], inFront: !!b[F.inFront],
+    blocked: !!b[F.blocked],
     shadowAngle: b[F.shadowAngle], shadowLen: b[F.shadowLen], indicated: b[F.indicated],
     gnomonAngle: b[F.gnomonAngle], correctGnomon: b[F.correctGnomon],
     u: vec(F.u), v: vec(F.v), normal: vec(F.normal), style: vec(F.style),
@@ -172,6 +193,7 @@ export function evaluate(dial, dateStr, clockMin, withMoon = true) {
     eclipseSep: mb[F.eclipseSep], eclipseObsc: mb[F.eclipseObsc],
     eclipseMag: mb[F.eclipseMag], eclipseKind: mb[F.eclipseKind],
     sunRadius: mb[F.sunRadius], moonRadius: mb[F.moonRadius],
+    blocked: !!mb[F.moonBlocked],
   };
   return result;
 }

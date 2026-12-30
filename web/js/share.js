@@ -1,6 +1,6 @@
 /* Share links, and the bench remembered between visits. */
 import { $, clamp } from './util.js';
-import { setNextId, state } from './state.js';
+import { isSkyline, setNextId, state } from './state.js';
 import { wasm, zoneName } from './core.js';
 import { homeCam } from './scene.js';
 import { render } from './render.js';
@@ -37,6 +37,7 @@ function cleanDial(raw, id) {
     magnetic: finite(raw.magnetic, -30, 30, 0), magneticAuto: !!raw.magneticAuto,
     planeAz: finite(raw.planeAz, 0, 360, 180), planeTilt: finite(raw.planeTilt, 0, 90, 45),
     gnomonLock: raw.gnomonLock !== false, gnomonAngle: finite(raw.gnomonAngle, 0, 90, Math.abs(lat)),
+    skyline: isSkyline(raw.skyline) ? raw.skyline : '',
   };
   if (typeof raw.zoneName === 'string') pendingZones.set(id, raw.zoneName);
   return dial;
@@ -75,7 +76,7 @@ export function decodeState(code) {
     if (typeof payload.show?.[key] === 'boolean') state.show[key] = payload.show[key];
   state.clockBasis = payload.clockBasis === 'dst' ? 'dst' : 'std';
   state.penumbra = finite(payload.penumbra, 1, 20, 1);
-  state.chartMetric = ['eot', 'daylen', 'error', 'noon', 'decl'].includes(payload.chartMetric)
+  state.chartMetric = ['eot', 'daylen', 'sunlit', 'error', 'noon', 'decl'].includes(payload.chartMetric)
     ? payload.chartMetric : 'eot';
   state.focus = !!payload.focus;
   const cam = payload.cam || {}, home = homeCam();

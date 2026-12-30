@@ -6,6 +6,7 @@ import { render2D } from './render2d.js';
 import { glReady, renderGL } from './webgl.js';
 import { updateReadout } from './readout.js';
 import { drawChart } from './chart.js';
+import { drawSkyline } from './skyline.js';
 import { drawMap } from './map.js';
 import { scheduleSave } from './share.js';
 import { syncOutputs } from './controls.js';
@@ -34,6 +35,7 @@ export function render() {
   updateReadout(selEval);
   syncOutputs(selEval);
   drawMap(selEval.a);
+  drawSkyline(selEval);
   drawChart();
   scheduleSave();
 }

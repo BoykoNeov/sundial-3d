@@ -212,7 +212,7 @@ export function renderGL(evals, selEval, w, h) {
       for (const [du, dv] of [[-1.95, -1.55], [1.95, -1.55], [1.95, 1.55], [-1.95, 1.55]])
         casters.push(onFace(du, dv, -0.34), onFace(du, dv, -PLATE_THICKNESS));
     }
-    if (a.above && a.sun[2] > 0.05) {
+    if (a.above && !a.blocked && a.sun[2] > 0.05) {
       const sz = Math.max(a.sun[2], 0.2); // keep sunset shadows on the lawn
       const foot = hull(casters.map(p => [p[0] - a.sun[0] / sz * Math.max(p[2], 0), p[1] - a.sun[1] / sz * Math.max(p[2], 0)]));
       const z = 0.012 + index * 0.0005, dark = grass.map(v => v * 0.62);
@@ -313,7 +313,7 @@ export function renderGL(evals, selEval, w, h) {
     const byMoon = !e.above && state.show.moon && moonlit(e);
     const total = e.above && e.moon.eclipseKind === 2;
     gl.uniform3fv(U.uLightDir, byMoon ? e.moon.vec : e.sun);
-    gl.uniform1f(U.uDirect, byMoon ? 0.75 * e.moon.illum : e.above && !total ? 1 : 0);
+    gl.uniform1f(U.uDirect, byMoon ? 0.75 * e.moon.illum : e.above && !e.blocked && !total ? 1 : 0);
     gl.uniform1f(U.uAmbient, plate ? (e.above ? 0.3 : 0.5) : ambient);
     gl.uniform1f(U.uExposure, exposure);
     gl.uniform1f(U.uPenumbra, state.penumbra);
